@@ -45,7 +45,6 @@ from examples.helhest_junior.odin_sim.odom import DriftingOdometry
 from examples.helhest_junior.odin_sim.sensor import OdinSensor
 from examples.helhest_junior.odin_sim.sim import build_sim
 from examples.helhest_junior.odin_sim.sim import ODIN_MOUNT_XYZ
-from examples.helhest_junior.odin_sim.sim import quat_to_mat
 from examples.helhest_junior.odin_sim.sim import WHEEL_JOINT_NAMES
 
 BASE_FRAME = "odin1_base_link"
@@ -74,7 +73,16 @@ class OdinSimNode(Node):
             f"building world={p['world']} dt={self.dt} "
             f"({self.steps_per_tick} steps/tick, tick {self.tick_period*1e3:.1f} ms)"
         )
-        self.sim = build_sim(world=p["world"], dt=self.dt, terrain_mu=p["terrain_mu"])
+        # CUDA graphs are disabled while the GL viewer is on. ViewerGL maps CUDA-GL interop
+        # buffers to upload instance transforms, and mixing that with replaying a captured graph
+        # in the same context faults it ("unspecified launch failure") a few seconds into
+        # driving. The viewer already halves throughput, so the graph was not buying much there.
+        self.sim = build_sim(
+            world=p["world"],
+            dt=self.dt,
+            terrain_mu=p["terrain_mu"],
+            use_cuda_graph=not p["viewer"],
+        )
         self.sensor = OdinSensor(self.sim.model, 0, ODIN_MOUNT_XYZ, seed=p["seed"])
         self.odom = DriftingOdometry(drift=p["odom_drift"], seed=p["seed"])
         self._rng = np.random.default_rng(p["seed"] + 1)
@@ -114,7 +122,7 @@ class OdinSimNode(Node):
 
         self._next_cloud = 0.0
         self._clouds = 0
-        self._last_cloud_world = None  # world-frame copy of the last scan, for the GL viewer
+        self._last_cloud_world = None  # (points, radii, colors) device arrays for the GL viewer
 
     def _declare_params(self) -> dict:
         d = self.declare_parameter
@@ -209,12 +217,10 @@ class OdinSimNode(Node):
 
     def _publish_cloud(self, stamp: TimeMsg, s=None) -> None:
         pts = self.sensor.scan(self.sim.current_state)
-        if self._viewer and s is not None:
+        if self._viewer:
             # The GL view is a world-frame scene; the published cloud is sensor-frame by contract.
-            rot = quat_to_mat(s.odin_quat)
-            self._last_cloud_world = (pts.astype(np.float64) @ rot.T + s.odin_pos).astype(
-                np.float32
-            )
+            # Built on device into fixed-length buffers -- see OdinSensor.viewer_arrays().
+            self._last_cloud_world = self.sensor.viewer_arrays(self.sim.current_state)
         msg = PointCloud2()
         msg.header.stamp = stamp
         msg.header.frame_id = BASE_FRAME

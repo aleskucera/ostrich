@@ -207,37 +207,34 @@ class OdinSim(BaseSimulator):
 
         self.viewer = newton.viewer.ViewerGL()
         self.viewer.set_model(self.model)
-        self._viewer_radii = None  # sized on first draw; the valid-return count varies per scan
+        # The viewer's point buffers live on OdinSensor, allocated once at full ray count.
 
-    def render(self, sim_time: float, points_world: np.ndarray | None = None) -> None:
-        """Draw one frame: robot, terrain, contacts, and the last ray hits coloured by range."""
+    def render(self, sim_time: float, cloud=None) -> None:
+        """Draw one frame: the robot, the terrain and the last ray hits coloured by range.
+
+        `cloud` is the (points, radii, colors) triple from `OdinSensor.viewer_arrays()` -- device
+        arrays of a FIXED length that are reused every frame. Two things are deliberately absent:
+
+        * no log_contacts. Reading any Contacts buffer faults the CUDA context in warp 1.13 once
+          the step is replayed from a graph, because the Python that rebinds `contacts` runs only
+          during capture and the handle left behind is stale. State arrays are safe -- current_state
+          is a stable object.
+        * no per-frame allocation and no varying array length. Both faults are asynchronous, so
+          they surface on the NEXT tick's readback rather than here, which is what made them look
+          like a physics divergence.
+        """
         if self.viewer is None:
             return
         self.viewer.begin_frame(sim_time)
         self.viewer.log_state(self.current_state)
-        # NO log_contacts here. It reads the Contacts buffers, and in warp 1.13 any readback of
-        # those faults the CUDA context once the step is replayed from a graph -- the Python that
-        # rebinds `contacts` runs only during capture, so the handle left behind is stale. The
-        # fault is asynchronous, so it surfaces on the NEXT tick's read_state() rather than here,
-        # which is what made it look like a physics divergence. State arrays are safe because
-        # `current_state` is a stable object. Verified: with the viewer on this killed the node
-        # after ~12 s. Contact dots are the only thing lost.
-        if points_world is not None and len(points_world):
-            n = len(points_world)
-            dev = self.model.device
-            # ViewerGL's point kernel needs a per-point radius; the scalar overload never reaches it.
-            if self._viewer_radii is None or len(self._viewer_radii) < n:
-                self._viewer_radii = wp.full(n, 0.025, dtype=wp.float32, device=dev)
-            rng = np.linalg.norm(points_world - self.current_state.body_q.numpy()[0][:3], axis=1)
-            frac = np.clip(rng / 12.0, 0.0, 1.0)[:, None]
-            colors = (1.0 - frac) * np.array([1.0, 0.45, 0.1]) + frac * np.array([0.15, 0.45, 1.0])
-            self.viewer.log_points(
-                "odin",
-                wp.array(points_world, dtype=wp.vec3, device=dev),
-                radii=self._viewer_radii[:n],
-                colors=wp.array(colors.astype(np.float32), dtype=wp.vec3, device=dev),
-            )
+        if cloud is not None:
+            points, radii, colors = cloud
+            self.viewer.log_points("odin", points, radii=radii, colors=colors)
         self.viewer.end_frame()
+        # Mirrors InteractiveSimulator._render_frame, which synchronises right after rendering.
+        # The GL upload goes through a CUDA-GL interop mapping, and launching the next step
+        # straight afterwards leaves that mapping racing the solver.
+        wp.synchronize()
 
     @property
     def viewer_running(self) -> bool:

@@ -112,6 +112,33 @@ def _points_kernel(
         valid[ray] = 0
 
 
+@wp.kernel
+def _viewer_points_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    chassis: int,
+    mount: wp.vec3,
+    points_local: wp.array(dtype=wp.vec3),
+    valid: wp.array(dtype=wp.int32),
+    max_range: float,
+    points_world: wp.array(dtype=wp.vec3),
+    colors: wp.array(dtype=wp.vec3),
+):
+    """Device-frame hits -> world points + range colouring, for the GL viewer.
+
+    Writes EVERY ray every frame -- misses are parked far below the world rather than dropped --
+    so the arrays handed to the viewer never change length. See OdinSensor.viewer_arrays().
+    """
+    i = wp.tid()
+    if valid[i] == 1:
+        X_wc = body_q[chassis]
+        points_world[i] = wp.transform_point(X_wc, mount + points_local[i])
+        frac = wp.min(wp.length(points_local[i]) / max_range, 1.0)
+        colors[i] = (1.0 - frac) * wp.vec3(1.0, 0.45, 0.1) + frac * wp.vec3(0.15, 0.45, 1.0)
+    else:
+        points_world[i] = wp.vec3(0.0, 0.0, -1.0e6)
+        colors[i] = wp.vec3(0.0, 0.0, 0.0)
+
+
 def load_ray_table() -> np.ndarray:
     """The measured per-pixel unit directions, dead pixels dropped -- shape [n_rays, 3]."""
     table = np.load(ODIN_DIRS_FILE.resolve()).reshape(-1, 3)
@@ -135,6 +162,13 @@ class OdinSensor:
         self._points = wp.zeros(self.n_rays, dtype=wp.vec3, device=dev)
         self._valid = wp.zeros(self.n_rays, dtype=wp.int32, device=dev)
         self._seed = seed
+        # Viewer buffers, allocated ONCE at full ray count and reused. Handing the viewer a
+        # differently-sized array each frame (the published cloud is compacted to valid returns,
+        # and that count swings as the robot drives) made ViewerGL write past the buffer it had
+        # sized on the first frame -- CUDA error 719, reliably, once you started driving.
+        self._view_points = None
+        self._view_colors = None
+        self._view_radii = None
 
     def scan(self, state) -> np.ndarray:
         """One frame -> [n_valid, 3] float32 points in the sensor frame."""
@@ -173,6 +207,35 @@ class OdinSensor:
         # PointCloud2.data is a host buffer regardless, so the readback is not an extra cost.
         pts = self._points.numpy()
         return np.ascontiguousarray(pts[self._valid.numpy() == 1], np.float32)
+
+    def viewer_arrays(self, state):
+        """Fixed-length (points, radii, colors) in WORLD frame for the GL viewer.
+
+        Always `n_rays` long, misses parked below the world -- exactly what lidar_teleop.py does.
+        The published cloud stays compacted and sensor-frame; only this view is padded. Everything
+        stays on device, so this costs nothing beyond one kernel.
+        """
+        dev = self.model.device
+        if self._view_points is None:
+            self._view_points = wp.zeros(self.n_rays, dtype=wp.vec3, device=dev)
+            self._view_colors = wp.zeros(self.n_rays, dtype=wp.vec3, device=dev)
+            # ViewerGL's point kernel needs a per-point radius; the scalar overload never reaches it.
+            self._view_radii = wp.full(self.n_rays, 0.025, dtype=wp.float32, device=dev)
+        wp.launch(
+            _viewer_points_kernel,
+            dim=self.n_rays,
+            inputs=[
+                state.body_q,
+                self.chassis,
+                self.mount,
+                self._points,
+                self._valid,
+                MAX_RANGE,
+            ],
+            outputs=[self._view_points, self._view_colors],
+            device=dev,
+        )
+        return self._view_points, self._view_radii, self._view_colors
 
 
 def _selftest(world: str) -> None:
