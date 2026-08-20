@@ -210,7 +210,7 @@ Two changes remove the contention, and together they hold:
 | Zenoh, GL on dGPU | 1579 (~63 s) |
 | Fast DDS, GL on Intel iGPU | 1505 (~60 s) |
 | stock `lidar_teleop` | ~64 s |
-| **Zenoh + GL on Intel iGPU** | **3606+ segments (144 s+), clean** |
+| **Zenoh + GL on Intel iGPU** | **6003 segments / 4 min 12 s, clean — zero CUDA errors, zero Xid** |
 
 1. **Zenoh instead of Fast DDS** (`ZENOH=0` reverts) — also what `helhest-singularity`'s README
    recommends for sim-only. The real robot cannot use it.
