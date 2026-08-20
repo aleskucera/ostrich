@@ -29,13 +29,9 @@ Headless self-test (no window; drives a script and prints per-scan hit stats):
 
     uv run python examples/helhest/lidar_teleop.py rendering=headless +selftest_steps=60 +sensor=odin
 
-GL viewer -- run it with OpenGL on the INTEGRATED GPU:
-
-    ostrich-gl uv run python examples/helhest/lidar_teleop.py
-
-Pinned to the NVIDIA GPU, OpenGL contends with the CUDA graph launches and the driver kills
-the context after ~60 s; it surfaces as a bogus "CUDA error 719", not as the Xid it is.
-See docs/getting-started/nvidia-gl-xid.md.
+The GL viewer renders on the integrated GPU on purpose (create_viewer unsets
+__GLX_VENDOR_LIBRARY_NAME); sharing the dGPU with the CUDA graphs kills the run after
+~60 s as a bogus "CUDA error 719". See docs/getting-started/nvidia-gl-xid.md.
 """
 
 import pathlib

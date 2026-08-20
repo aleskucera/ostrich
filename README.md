@@ -125,22 +125,17 @@ PATH=~/.local/opt/cmake-3.27.0-linux-x86_64/bin:$PATH uv sync --extra sim
 
 All dependencies are pinned to exact versions for reproducibility. `uv` handles the virtual environment automatically.
 
-### Running examples with the GL viewer
+### A note on the GL viewer and NVIDIA laptops
 
-> [!IMPORTANT]
-> On a laptop with a discrete NVIDIA GPU, run GL examples with OpenGL on the **integrated** GPU:
->
-> ```bash
-> ostrich-gl uv run python examples/helhest/lidar_teleop.py            # helper, see the docs page
-> env -u __GLX_VENDOR_LIBRARY_NAME uv run python examples/...   # same thing, explicit
-> ```
->
-> If OpenGL is pinned to the NVIDIA GPU (common on Hyprland/Wayland setups, via
-> `__GLX_VENDOR_LIBRARY_NAME=nvidia`), OpenGL and the CUDA graph launches contend for it and the
-> driver's scheduler kills the context after ~60 s — `NVRM: Xid 13, SKEDCHECK22_INVALIDATE_ACTIVE_QMD`.
-> The simulator only sees it one readback later as `CUDA error 719: unspecified launch failure`,
-> which looks like a physics divergence but is not. CUDA itself is unaffected by the change.
-> See [docs/getting-started/nvidia-gl-xid.md](docs/getting-started/nvidia-gl-xid.md).
+Ostrich renders the GL viewer on the **integrated** GPU, unsetting `__GLX_VENDOR_LIBRARY_NAME`
+before the GL context is created. This is deliberate and needs nothing from you.
+
+If OpenGL shares the discrete GPU with the solver's CUDA graph launches, the driver's scheduler
+eventually kills the context — `NVRM: Xid 13, SKEDCHECK22_INVALIDATE_ACTIVE_QMD` — and the
+simulator only sees it one readback later as `CUDA error 719: unspecified launch failure`, which
+looks like a physics divergence but is not. CUDA itself is unaffected by rendering elsewhere, and
+the viewer does not use GL/CUDA interop. Details:
+[docs/getting-started/nvidia-gl-xid.md](docs/getting-started/nvidia-gl-xid.md).
 
 ---
 

@@ -10,15 +10,22 @@ followed by hundreds of the same error as the process tears down. The traceback 
 touched the GPU next — usually a `.numpy()` readback of `body_q` — so it reads like a physics
 divergence. It is not. Headless runs never fault.
 
-**Fix.** Launch GL examples with OpenGL on the integrated GPU:
+**Fix — already applied.** `RenderingConfig.create_viewer` unsets `__GLX_VENDOR_LIBRARY_NAME`
+before building the GL context, so GL renders on the integrated GPU and the dGPU is left doing
+compute only. Nothing to remember at the call site; a note is printed when it kicks in:
 
-```bash
-ostrich-gl uv run python examples/helhest/lidar_teleop.py            # helper (below)
-env -u __GLX_VENDOR_LIBRARY_NAME uv run python examples/...          # same thing, explicit
+```
+  OpenGL was pinned to the NVIDIA GPU (__GLX_VENDOR_LIBRARY_NAME=nvidia); rendering on
+  the integrated GPU instead. ...
 ```
 
-`RenderingConfig.create_viewer` prints a warning if you forget. The `ostrich-gl` helper is a
-one-liner in `~/.bashrc`:
+This works because the variable is only a *manual override* for libglvnd, read lazily when a GLX
+call first needs to pick a vendor — later than `create_viewer`. With it gone, libglvnd asks the
+GLX server and picks the iGPU here (or NVIDIA on a machine that has nothing else), so removing it
+is safe on any hardware. Verified: `GL_RENDERER` goes from `NVIDIA RTX A500 Laptop GPU/PCIe/SSE2`
+to `Mesa Intel(R) Arc(tm) Graphics (MTL)` while warp still reports `cuda:0`.
+
+For **non-ostrich** GL programs in the same session (rviz, blender) there is a `~/.bashrc` helper:
 
 ```bash
 ostrich-gl() {

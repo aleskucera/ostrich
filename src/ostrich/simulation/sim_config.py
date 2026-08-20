@@ -63,7 +63,7 @@ class RenderingConfig:
                 num_frames=num_segments,
             )
         elif self.vis_type == "gl":
-            _warn_if_gl_pinned_to_nvidia()
+            _unpin_gl_from_nvidia()
             return newton.viewer.ViewerGL()
         elif self.vis_type == "null" or self.vis_type is None:
             return newton.viewer.ViewerNull(num_segments)
@@ -71,8 +71,8 @@ class RenderingConfig:
             raise ValueError(f"Unsupported rendering type: {self.vis_type}")
 
 
-def _warn_if_gl_pinned_to_nvidia() -> None:
-    """Warn when OpenGL is pinned to the NVIDIA GPU, which crashes GL runs on this hardware.
+def _unpin_gl_from_nvidia() -> None:
+    """Move OpenGL off the NVIDIA GPU before the GL context is created.
 
     When CUDA graph launches and OpenGL contend for the same GPU, the NVIDIA driver's scheduler
     can fail to invalidate an active compute QMD and kill the context:
@@ -84,23 +84,22 @@ def _warn_if_gl_pinned_to_nvidia() -> None:
     is why this cost days to find. Measured on an RTX A500 laptop: any GL example dies within
     ~60 s, `examples/helhest/lidar_teleop.py` included; headless never faults.
 
-    `__GLX_VENDOR_LIBRARY_NAME=nvidia` (standard NVIDIA-on-Hyprland boilerplate) is what forces
-    GLX onto the dGPU. Unsetting it renders on the integrated GPU and leaves the dGPU doing
-    compute only -- CUDA is unaffected, since it never goes through libglvnd. Nothing is lost:
-    ViewerGL does not need GL/CUDA interop.
+    `__GLX_VENDOR_LIBRARY_NAME=nvidia` (standard NVIDIA-on-Hyprland boilerplate, inherited by
+    every process in the session) is what forces GLX onto the dGPU. It is only a manual override:
+    with it gone, libglvnd asks the GLX server which vendor to use and picks the integrated GPU
+    here, or NVIDIA on a machine that has nothing else. Removing it is therefore safe everywhere,
+    and it is read lazily at vendor-lookup time -- unsetting it now, before ViewerGL builds its
+    window, is early enough.
+
+    Nothing is lost: CUDA never goes through libglvnd and stays on the dGPU, and ViewerGL does
+    not use GL/CUDA interop. Full write-up: docs/getting-started/nvidia-gl-xid.md.
     """
-    if _os.environ.get("__GLX_VENDOR_LIBRARY_NAME", "").lower() != "nvidia":
+    if _os.environ.pop("__GLX_VENDOR_LIBRARY_NAME", "").lower() != "nvidia":
         return
     print(
-        "\n"
-        "  WARNING: __GLX_VENDOR_LIBRARY_NAME=nvidia -- OpenGL is pinned to the NVIDIA GPU.\n"
-        "  GL + CUDA graphs on one GPU trips the driver's scheduler (Xid 13,\n"
-        "  SKEDCHECK22_INVALIDATE_ACTIVE_QMD) and kills the run after ~60 s with a\n"
-        "  misleading 'CUDA error 719'. Launch GL examples with GL on the iGPU instead:\n"
-        "\n"
-        "      ostrich-gl uv run python examples/...\n"
-        "\n"
-        "  Check for recurrences with:  journalctl -k | grep SKEDCHECK22\n"
-        "  Details:                    docs/getting-started/nvidia-gl-xid.md\n",
+        "  OpenGL was pinned to the NVIDIA GPU (__GLX_VENDOR_LIBRARY_NAME=nvidia); rendering on\n"
+        "  the integrated GPU instead. GL sharing the GPU with CUDA graphs kills the run after\n"
+        "  ~60 s with a misleading 'CUDA error 719' (really NVIDIA Xid 13).\n"
+        "  See docs/getting-started/nvidia-gl-xid.md. CUDA is unaffected.",
         file=_sys.stderr,
     )

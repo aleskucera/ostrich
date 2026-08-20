@@ -66,18 +66,15 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 
 ---
 
-## Environment: GL examples must render on the iGPU
+## Environment: the GL viewer renders on the iGPU
 
-Any example that opens the GL viewer must be launched with OpenGL on the **integrated** GPU:
+`RenderingConfig.create_viewer` unsets `__GLX_VENDOR_LIBRARY_NAME` before creating the GL
+context, so OpenGL lands on the integrated GPU. Do not "fix" this — it is load-bearing.
 
-```bash
-ostrich-gl uv run python examples/helhest/lidar_teleop.py     # helper in ~/.bashrc
-env -u __GLX_VENDOR_LIBRARY_NAME uv run python examples/...   # same thing, explicit
-```
-
-If OpenGL stays pinned to the NVIDIA GPU, GL and the CUDA graph launches contend for it and the
-driver's scheduler kills the context after ~60 s (`NVRM: Xid 13,
-SKEDCHECK22_INVALIDATE_ACTIVE_QMD`). The process only sees it one readback later as
-`CUDA error 719: unspecified launch failure`, which looks like a physics divergence, a bad
-contact, or a warp bug — **it is none of those**. Before debugging a 719, run
-`journalctl -k | grep SKEDCHECK22`. Full write-up: `docs/getting-started/nvidia-gl-xid.md`.
+If OpenGL shares the dGPU with the CUDA graph launches, the driver's scheduler kills the context
+after ~60 s (`NVRM: Xid 13, SKEDCHECK22_INVALIDATE_ACTIVE_QMD`) and the process only sees it one
+readback later as `CUDA error 719: unspecified launch failure` — which looks like a physics
+divergence, a bad contact, or a warp bug, and is **none of those**. Before debugging a 719, run
+`journalctl -k | grep SKEDCHECK22`; the Xid is the ground truth. compute-sanitizer stays silent
+because the fault lands inside `wp.capture_launch`. Full write-up:
+`docs/getting-started/nvidia-gl-xid.md`.

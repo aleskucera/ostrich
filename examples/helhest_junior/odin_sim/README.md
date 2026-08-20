@@ -218,10 +218,10 @@ Two changes remove the contention, and together they hold:
    the dGPU even though this laptop has an Intel Arc iGPU and the NVIDIA is a display-less 3D
    controller. Unsetting it leaves the dGPU doing compute only. Nothing is lost — ViewerGL's
    `ENABLE_CUDA_INTEROP` is False in this build, so GL never needed the CUDA device.
-   The tmuxinator config does this for you (`igpu` in its `pre` block). Outside it, use the
-   `ostrich-gl` helper in `~/.bashrc` — `ostrich-gl uv run python examples/...`. This is not
-   specific to the Odin sim: it applies to **every** ostrich GL run, and the repo-wide write-up
-   lives in [`docs/getting-started/nvidia-gl-xid.md`](../../../docs/getting-started/nvidia-gl-xid.md).
+   `RenderingConfig.create_viewer` now does this itself for every ostrich GL run, so nothing is
+   needed at the call site; the tmuxinator `igpu` pre-block is kept only so rviz and friends in
+   the same windows get the same treatment. Repo-wide write-up:
+   [`docs/getting-started/nvidia-gl-xid.md`](../../../docs/getting-started/nvidia-gl-xid.md).
 
 **If it still bites:** the driver was upgraded on 2026-08-19 (`nvidia-open-dkms`
 610.43.02 → 610.57.04) and 610.43.02 is still in `/var/cache/pacman/pkg/`, so a downgrade is a

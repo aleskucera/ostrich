@@ -1,15 +1,12 @@
 # @package rendering
 #
-# !! NVIDIA + OpenGL: launch GL runs with `ostrich-gl` (i.e. `env -u __GLX_VENDOR_LIBRARY_NAME`).
-#
-# If OpenGL is pinned to the NVIDIA GPU, GL and CUDA graphs contend for it and the driver's
-# scheduler eventually kills the context:
+# NVIDIA + OpenGL: create_viewer() renders this on the INTEGRATED GPU, unsetting
+# __GLX_VENDOR_LIBRARY_NAME first. Sharing the dGPU between OpenGL and the solver's CUDA graph
+# launches trips the driver's scheduler --
 #     NVRM: Xid 13, Graphics Exception: SKEDCHECK22_INVALIDATE_ACTIVE_QMD failed
-# The application only sees it one readback later as "CUDA error 719: unspecified launch failure",
-# raised inside wp.capture_launch, which reads like a physics divergence. Every GL example dies
-# within ~60 s that way; headless never does. Rendering on the iGPU leaves the dGPU for compute --
-# CUDA is unaffected (it never goes through libglvnd) and ViewerGL needs no GL/CUDA interop.
-# Check for recurrences with:  journalctl -k | grep SKEDCHECK22
+# -- and the run dies ~60 s later as "CUDA error 719: unspecified launch failure" raised inside
+# wp.capture_launch, which reads like a physics divergence. Check with:
+#     journalctl -k | grep SKEDCHECK22
 # Full write-up: docs/getting-started/nvidia-gl-xid.md
 _target_: ostrich.RenderingConfig
 vis_type: "gl"
