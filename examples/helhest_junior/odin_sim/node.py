@@ -73,16 +73,7 @@ class OdinSimNode(Node):
             f"building world={p['world']} dt={self.dt} "
             f"({self.steps_per_tick} steps/tick, tick {self.tick_period*1e3:.1f} ms)"
         )
-        # CUDA graphs are disabled while the GL viewer is on. ViewerGL maps CUDA-GL interop
-        # buffers to upload instance transforms, and mixing that with replaying a captured graph
-        # in the same context faults it ("unspecified launch failure") a few seconds into
-        # driving. The viewer already halves throughput, so the graph was not buying much there.
-        self.sim = build_sim(
-            world=p["world"],
-            dt=self.dt,
-            terrain_mu=p["terrain_mu"],
-            use_cuda_graph=not p["viewer"],
-        )
+        self.sim = build_sim(world=p["world"], dt=self.dt, terrain_mu=p["terrain_mu"])
         self.sensor = OdinSensor(self.sim.model, 0, ODIN_MOUNT_XYZ, seed=p["seed"])
         self.odom = DriftingOdometry(drift=p["odom_drift"], seed=p["seed"])
         self._rng = np.random.default_rng(p["seed"] + 1)
@@ -122,7 +113,6 @@ class OdinSimNode(Node):
 
         self._next_cloud = 0.0
         self._clouds = 0
-        self._last_cloud_world = None  # (points, radii, colors) device arrays for the GL viewer
 
     def _declare_params(self) -> dict:
         d = self.declare_parameter
@@ -201,7 +191,7 @@ class OdinSimNode(Node):
             self._gt.publish(s, stamp)
 
         if s.sim_time >= self._next_cloud:
-            self._publish_cloud(stamp, s)
+            self._publish_cloud(stamp)
             # Advance on the IDEAL grid, not from the current time. The tick is a whole number of
             # physics steps and the sweep period is 69 ms, so the two do not divide; a deadline set
             # from the overshoot loses the remainder every time and the sweep rate sags (measured
@@ -210,17 +200,11 @@ class OdinSimNode(Node):
             if self._next_cloud <= s.sim_time:  # fell a whole period behind, e.g. graph capture
                 self._next_cloud = s.sim_time + self.cloud_period
         if self._viewer:
-            # Redraw every tick even though the cloud only refreshes at `cloud_rate`; the stale
-            # scan in between is exactly what a consumer of the real sensor sees too.
-            self.sim.render(s.sim_time, self._last_cloud_world)
+            self.sim.render(s.sim_time)
         return s.sim_time
 
-    def _publish_cloud(self, stamp: TimeMsg, s=None) -> None:
+    def _publish_cloud(self, stamp: TimeMsg) -> None:
         pts = self.sensor.scan(self.sim.current_state)
-        if self._viewer:
-            # The GL view is a world-frame scene; the published cloud is sensor-frame by contract.
-            # Built on device into fixed-length buffers -- see OdinSensor.viewer_arrays().
-            self._last_cloud_world = self.sensor.viewer_arrays(self.sim.current_state)
         msg = PointCloud2()
         msg.header.stamp = stamp
         msg.header.frame_id = BASE_FRAME
@@ -340,7 +324,7 @@ def main(args=None) -> None:
             if node.sim.viewer_paused:
                 # Redraw but do not step. /clock stops with us, so the whole pipeline freezes
                 # coherently instead of racing ahead of a stationary robot.
-                node.sim.render(node.sim.sim_time, node._last_cloud_world)
+                node.sim.render(node.sim.sim_time)
                 continue
             sim_t = node.tick()
 

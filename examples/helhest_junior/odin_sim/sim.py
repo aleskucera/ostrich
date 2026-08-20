@@ -209,30 +209,25 @@ class OdinSim(BaseSimulator):
         self.viewer.set_model(self.model)
         # The viewer's point buffers live on OdinSensor, allocated once at full ray count.
 
-    def render(self, sim_time: float, cloud=None) -> None:
-        """Draw one frame: the robot, the terrain and the last ray hits coloured by range.
+    def render(self, sim_time: float) -> None:
+        """Draw one frame: the robot and the terrain. Deliberately nothing else.
 
-        `cloud` is the (points, radii, colors) triple from `OdinSensor.viewer_arrays()` -- device
-        arrays of a FIXED length that are reused every frame. Two things are deliberately absent:
+        No ray cloud -- RViz draws `/odin1/cloud_raw` far better, and pushing 48k points per frame
+        through ViewerGL's CUDA-GL interop upload is what made this window both slow and fragile.
+        What is left is a handful of body transforms, which costs almost nothing.
 
-        * no log_contacts. Reading any Contacts buffer faults the CUDA context in warp 1.13 once
-          the step is replayed from a graph, because the Python that rebinds `contacts` runs only
-          during capture and the handle left behind is stale. State arrays are safe -- current_state
-          is a stable object.
-        * no per-frame allocation and no varying array length. Both faults are asynchronous, so
-          they surface on the NEXT tick's readback rather than here, which is what made them look
-          like a physics divergence.
+        No log_contacts either: reading any Contacts buffer faults the CUDA context in warp 1.13
+        once the step is replayed from a graph, because the Python that rebinds `contacts` runs
+        only during capture and the handle left behind is stale. State arrays are safe --
+        `current_state` is a stable object.
         """
         if self.viewer is None:
             return
         self.viewer.begin_frame(sim_time)
         self.viewer.log_state(self.current_state)
-        if cloud is not None:
-            points, radii, colors = cloud
-            self.viewer.log_points("odin", points, radii=radii, colors=colors)
         self.viewer.end_frame()
-        # Mirrors InteractiveSimulator._render_frame, which synchronises right after rendering.
-        # The GL upload goes through a CUDA-GL interop mapping, and launching the next step
+        # Mirrors InteractiveSimulator._render_frame, which synchronises right after rendering:
+        # the GL upload goes through a CUDA-GL interop mapping, and launching the next step
         # straight afterwards leaves that mapping racing the solver.
         wp.synchronize()
 
