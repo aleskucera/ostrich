@@ -176,9 +176,22 @@ The `map → world_gt` edge is identity, honest to a few centimetres: `elevation
 grows after startup is real error, not a frame offset.
 
 **The GL window — physical reality.** `-p viewer:=true` opens ostrich's own viewer on the same
-model: robot and wheel meshes, terrain, contact points, and the live ray hits coloured by range,
-with mouse orbit. This is the view that makes a contact bug obvious in seconds rather than as a
-CUDA fault three layers downstream.
+model: the robot and wheel meshes and the terrain, where they actually are, with mouse orbit.
+
+It draws **no point cloud and no contact points**, deliberately. RViz draws `/odin1/cloud_raw`
+better anyway, and pushing ~48k points per frame through ViewerGL's CUDA-GL interop upload raced
+the physics CUDA graph in the same context and faulted it ("unspecified launch failure") a few
+seconds into driving. Without the cloud the window costs a handful of body transforms per frame:
+
+| viewer configuration | result while driving |
+|---|---|
+| cloud + CUDA graphs | died at sim t 3–12 s |
+| no cloud, graphs off | 0.15× realtime — stable but unusable |
+| **no cloud, graphs on** | **1.00× realtime, 102 s / 1479 clouds, zero errors** |
+
+(Contact points are out for a second, independent reason: reading any `Contacts` buffer faults the
+context once the step is replayed from a graph. See `contact_probe.py`, which segfaults on that
+same readback.)
 
 Because the node publishes `/clock`, **pausing the viewer (SPACE) freezes the entire pipeline
 coherently** — sim time stops, so `elevation_node` stops with it, and you can orbit a stopped
