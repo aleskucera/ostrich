@@ -25,7 +25,8 @@ from visualization_msgs.msg import Marker
 from visualization_msgs.msg import MarkerArray
 
 WORLD_FRAME = "world_gt"
-BASE_GT_FRAME = "base_gt"
+BASE_GT_FRAME = "base_gt"  # true CHASSIS pose (what the markers hang off)
+ODIN_GT_FRAME = "odin_gt"  # true ODIN DEVICE pose -- the like-for-like partner of odin1_base_link
 MAP_FRAME = "map"
 
 _ROBOT_COLOR = ColorRGBA(r=0.95, g=0.55, b=0.15, a=0.85)
@@ -50,18 +51,17 @@ class GroundTruthPublisher:
         self._terrain_msg.header.stamp = stamp  # keep the latched copy from ageing out of TF time
 
         pose = state.body_q[0]
-        tf = TransformStamped()
-        tf.header.stamp = stamp
-        tf.header.frame_id = WORLD_FRAME
-        tf.child_frame_id = BASE_GT_FRAME
-        tf.transform.translation.x = float(pose[0])
-        tf.transform.translation.y = float(pose[1])
-        tf.transform.translation.z = float(pose[2])
-        tf.transform.rotation.x = float(pose[3])
-        tf.transform.rotation.y = float(pose[4])
-        tf.transform.rotation.z = float(pose[5])
-        tf.transform.rotation.w = float(pose[6])
-        self._tf.sendTransform(tf)
+        # Two truth frames, because comparing unlike frames hides the thing you want to see:
+        #   base_gt - true CHASSIS pose; the body markers are drawn from it.
+        #   odin_gt - true DEVICE pose. Diff it against the pipeline's odin1_base_link and you get
+        #             PURE localization error, starting at zero. Against base_gt you would instead
+        #             read the constant 0.11/0/0.10 mount offset with the drift buried inside it.
+        self._tf.sendTransform(
+            [
+                _pose_tf(stamp, WORLD_FRAME, BASE_GT_FRAME, pose[:3], pose[3:7]),
+                _pose_tf(stamp, WORLD_FRAME, ODIN_GT_FRAME, state.odin_pos, state.odin_quat),
+            ]
+        )
 
         arr = MarkerArray()
         for i, shape in enumerate(self._shapes):
@@ -152,6 +152,21 @@ def _terrain_cloud(hm) -> PointCloud2:
     msg.data = np.ascontiguousarray(pts).tobytes()
     msg.is_dense = True
     return msg
+
+
+def _pose_tf(stamp, parent: str, child: str, pos, quat) -> TransformStamped:
+    tf = TransformStamped()
+    tf.header.stamp = stamp
+    tf.header.frame_id = parent
+    tf.child_frame_id = child
+    tf.transform.translation.x = float(pos[0])
+    tf.transform.translation.y = float(pos[1])
+    tf.transform.translation.z = float(pos[2])
+    tf.transform.rotation.x = float(quat[0])
+    tf.transform.rotation.y = float(quat[1])
+    tf.transform.rotation.z = float(quat[2])
+    tf.transform.rotation.w = float(quat[3])
+    return tf
 
 
 def _identity_tf(parent: str, child: str) -> TransformStamped:

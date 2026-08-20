@@ -1,0 +1,112 @@
+# tmuxinator project for the Odin pipeline driven by the ostrich SIMULATOR instead of a bag.
+#
+# Same shape as helhest_stack's odin-demo, with the bag-replay pane replaced by the sim node --
+# so `elevation_node` runs the exact params the robot runs, against a robot that reacts to its
+# commands instead of a recording that cannot.
+#
+# Symlink it into ~/.config/tmuxinator so it can be launched from anywhere:
+#
+#   ln -s ~/projects/ostrich-odinsim/examples/helhest_junior/odin_sim/sim-demo.tmuxinator.yml \
+#         ~/.config/tmuxinator/sim-demo.yml
+#
+#   tmuxinator start sim-demo
+#   WORLD=slalom tmuxinator start sim-demo
+#   WORLD=pocket ODOM_DRIFT=3 tmuxinator start sim-demo      # punish the localization
+#   VIEWER=true tmuxinator start sim-demo                    # + ostrich's GL reality window
+#   EXTRA='-p plan_actuate:=false' tmuxinator start sim-demo # plan but do not drive
+#
+# Worlds: gap, slalom, pillars, pocket, ridge, bumpy (helhest_stack's own WORLDS, so a run here is
+# comparable to its eval numbers on the same scene). Drive it by clicking "2D Nav Goal" in RViz.
+#
+# TIME: the sim publishes /clock and must NOT have use_sim_time; every other pane must. That is
+# what keeps a slower-than-wallclock sim correct rather than broken. If a pane comes up before the
+# sim starts publishing /clock its clock sits at 0 until the first tick -- harmless, it settles.
+#
+# Panes: sim, elevation_node, rviz2, drift (live truth-vs-estimate readout), then shell and rqt.
+
+<%
+  home    = ENV['HOME']
+  # tmuxinator renders this through Erubis inside Project.load(path), so the local `path` (the
+  # ~/.config/tmuxinator symlink) is in scope; realpath follows it back into the worktree.
+  # REPO is the escape hatch if a future tmuxinator renames that local.
+  repo    = ENV['REPO'] || File.expand_path('../../..', File.dirname(File.realpath(path)))
+  stack   = ENV['STACK'] || "#{home}/projects/helhest_stack"
+  exec_sh = ENV['EXEC_SH'] || "#{home}/projects/helhest-singularity/exec.sh"
+
+  world   = ENV['WORLD']  || 'pillars'
+  drift   = ENV['ODOM_DRIFT'] || '1.0'
+  viewer  = ENV['VIEWER'] || 'false'
+
+  # Same Fast DDS shared-memory profile every other helhest pane uses. Our clouds are ~310 kB so
+  # they would not hit the fragmentation drop documented in helhest_stack/ros/README.md, but every
+  # participant must agree on the profile, and this keeps headroom if the ray table grows.
+  dds     = "export FASTRTPS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\" && export FASTDDS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\""
+
+  # Plain ROS + localhost discovery, for rviz / tf2_echo / rqt panes.
+  ros     = "source /opt/ros/jazzy/setup.bash && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && #{dds}"
+
+  # The simulator: ostrich + newton + this worktree, NO use_sim_time (it is the clock source).
+  sim_env = "source \"#{repo}/odin_env.sh\" && #{dds}"
+  sim_args = "-p world:=#{world} -p odom_drift:=#{drift} -p viewer:=#{viewer}"
+
+  # The pipeline under test: helhest_stack's dev-shell + its ros package.
+  dev     = "source \"#{stack}/ros/dev-shell.sh\" && export PYTHONPATH=\"#{stack}/ros/helhest_stack_ros:$PYTHONPATH\" && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && #{dds}"
+
+  # The robot's own params file stays the source of truth; EXTRA overrides on top (inline -p wins).
+  #
+  # Two of these overrides work around bugs in helhest_stack that this simulator is the first thing
+  # to hit, and BOTH should disappear once they are fixed upstream:
+  #   plan_batch 4095   - odin_elevation.params.yaml sets plan_n_mu: 3, MppiGpu requires n_mu to
+  #                       divide the batch, and nothing sets a batch that satisfies the 4096
+  #                       default -- so that file as committed cannot start the node. 4095 is what
+  #                       its own comment intends ("candidates drop 4096 -> 1365").
+  #   joint_states_topic - elevation_node.py:1212 calls joint_states_to_model() but never imports
+  #                       it, so the node dies with NameError on the first /joint_states message.
+  #                       Nothing on the Odin path publishes that topic on the real robot, which is
+  #                       why it stayed hidden; the sim is the first thing that does. Cost of
+  #                       avoiding it: the MPPI rollouts lose their realized-wheel seed and replan
+  #                       from wheels-at-rest each frame.
+  params  = "#{stack}/ros/odin/odin_elevation.params.yaml"
+  # Aimed at a dead topic rather than the empty string that would "disable" the subscription
+  # outright: an empty value cannot survive this command's quoting. The pane is wrapped in
+  # bash -c '...', and while single quotes protect '' or "" from the OUTER shell, the inner bash
+  # re-parses the script and strips them either way -- rcl then gets a valueless
+  # `joint_states_topic:=` and refuses to start. A topic nobody publishes needs no quoting at all,
+  # and elevation_node already tolerates that stream being silent.
+  fixups  = '-p plan_batch:=4095 -p joint_states_topic:=/unused_by_sim'
+  args    = "--ros-args --params-file #{params} -p use_sim_time:=true #{fixups} #{ENV['EXTRA']}".strip
+%>
+
+name: sim-demo
+root: <%= repo %>
+
+windows:
+  - demo:
+      layout: main-vertical
+      panes:
+        - sim:
+          - <%= exec_sh %> bash -c '<%= sim_env %> && echo "WORLD=<%= world %> ODOM_DRIFT=<%= drift %> VIEWER=<%= viewer %>" && python3 -m examples.helhest_junior.odin_sim.node --ros-args <%= sim_args %>; exec bash'
+        - node:
+          - <%= exec_sh %> bash -c '<%= dev %> && python3 -m helhest_stack_ros.elevation_node <%= args %>; exec bash'
+        - rviz:
+          - <%= exec_sh %> bash -c '<%= ros %> && rviz2 -d "<%= stack %>/ros/helhest_stack_ros/rviz/odin_elevation.rviz" --ros-args -p use_sim_time:=true; exec bash'
+        # Localization error as a NUMBER, live. odin_gt is the TRUE device pose and
+        # odin1_base_link is the pipeline's estimate of the SAME frame, so this reads pure drift:
+        # ~zero at start, walking away as ODOM_DRIFT is raised. (Diffing base_gt instead would
+        # read the constant 0.11/0/0.10 mount offset with the drift buried inside it.)
+        - drift:
+          - <%= exec_sh %> bash -c '<%= ros %> && sleep 8 && ros2 run tf2_ros tf2_echo odin_gt odin1_base_link --ros-args -p use_sim_time:=true; exec bash'
+  # Trajectory CSV + plot on Ctrl-C, same tool the bag demos use. Follows the ESTIMATE; point it at
+  # world_gt/base_gt instead to log ground truth.
+  - traj:
+      panes:
+        - <%= exec_sh %> bash -c '<%= ros %> && python3 "<%= stack %>/ros/traj_logger.py" --base-frame odin1_base_link --ros-args -p use_sim_time:=true; exec bash'
+  # Scratch shell with the SIM env (ostrich + newton + ROS), for `ros2 topic ...` and poking at the
+  # simulator. Use the `node` pane's env instead if you want to import helhest.
+  - shell:
+      panes:
+        - <%= exec_sh %> bash -c '<%= sim_env %>; exec bash'
+  # Live parameter tuning of the running elevation_node.
+  - rqt:
+      panes:
+        - <%= exec_sh %> bash -c '<%= ros %> && ros2 run rqt_reconfigure rqt_reconfigure; exec bash'

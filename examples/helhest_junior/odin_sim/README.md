@@ -14,7 +14,33 @@ The sensor is the *measured* Odin-1 ray table — 256×192 per-pixel directions 
 real robot's `bags/in_speed_odin0`, including the device's permanently dead edge pixels — not a
 datasheet cone.
 
-## Running it
+## Running it — tmuxinator
+
+The whole thing in one command, same shape as `helhest_stack`'s `odin-demo` with the bag pane
+replaced by the simulator:
+
+```bash
+ln -s ~/projects/ostrich-odinsim/examples/helhest_junior/odin_sim/sim-demo.tmuxinator.yml \
+      ~/.config/tmuxinator/sim-demo.yml
+
+tmuxinator start sim-demo
+WORLD=slalom tmuxinator start sim-demo
+WORLD=pocket ODOM_DRIFT=3 tmuxinator start sim-demo      # punish the localization
+VIEWER=true tmuxinator start sim-demo                    # + the GL reality window
+EXTRA='-p plan_actuate:=false' tmuxinator start sim-demo # plan but do not drive
+```
+
+Panes: **sim**, **elevation_node**, **rviz2**, and **drift** — a live `tf2_echo odin_gt
+odin1_base_link`, i.e. the localization error as a number. Then `traj`, `shell`, `rqt` windows.
+Drive it by clicking *2D Nav Goal* in RViz.
+
+Measured on `pillars`: drift reads ~1 mm while parked and ~3.7 cm after driving out to the pillar
+field at `ODOM_DRIFT=1`.
+
+The config carries two `-p` overrides for the upstream bugs listed under *Known gaps*; both should
+be deleted once `helhest_stack` is fixed.
+
+## Running it manually
 
 Everything runs inside the helhest Apptainer (ROS 2 Jazzy, Python 3.12, CUDA via `--nv`). The
 container supplies ROS; `odin_env.sh` injects ostrich, newton and helhest_stack via `PYTHONPATH`.
@@ -91,7 +117,8 @@ ground-truth TF branch (`ground_truth:=true`, the default):
 | Topic / frame | |
 |---|---|
 | `world_gt` | root frame; carries an identity edge to `map` |
-| `world_gt → base_gt` | the robot's TRUE pose |
+| `world_gt → base_gt` | the robot's TRUE chassis pose (the body markers hang off it) |
+| `world_gt → odin_gt` | the TRUE Odin device pose — diff against `odin1_base_link` for **pure drift** |
 | `/gt/robot` | `MarkerArray` of the real body geometry, read off the model itself |
 | `/gt/terrain` | the real heightmap as a latched cloud |
 
