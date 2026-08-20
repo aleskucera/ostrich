@@ -71,8 +71,8 @@ slower-than-wallclock sim correct rather than broken — the stack sees one cons
 |---|---|---|
 | `world` | `pillars` | one of helhest_stack's `WORLDS`: gap, slalom, pillars, pocket, ridge, bumpy |
 | `odom_drift` | `1.0` | **the localization-quality dial.** 0 = perfect, 1 ≈ plausible SLAM drift, 3+ = punishing |
-| `dt` | `0.005` | physics timestep |
-| `tick_rate` | `100.0` | publish/step rate for imu, odom, joint_states |
+| `dt` | `0.05` | physics timestep |
+| `tick_rate` | `20.0` | publish/step rate for imu, odom, joint_states |
 | `cloud_rate` | `14.5` | the real Odin's measured sweep rate |
 | `real_time_factor` | `1.0` | wall-clock pacing target; the sim slips (and says so) if it cannot keep up |
 | `terrain_mu` | `0.8` | terrain friction, combines with the wheels' own |
@@ -89,13 +89,34 @@ Measured on an RTX A500 laptop GPU (4 GiB) — i.e. the floor, not the ceiling:
 |---|---|---|
 | no graph, dt=0.005 | 70 ms | 0.07× |
 | no graph, dt=0.03 | 134 ms | 0.22× |
-| **graph, dt=0.02** | **15.5 ms** | **1.29×** |
-| graph, dt=0.03 | 15.5 ms | 1.94× |
+| graph, dt=0.02 | 15.5 ms | 1.29× |
+| **graph, dt=0.05** | **15.5 ms** | **~3.2×** |
 
 The solver is *launch-overhead* bound at Helhest's scale — 4 bodies through 16 Newton × 26 PCR
 iterations of tiny kernels — which is why step time is flat in dt and why capturing a whole tick
 into a CUDA graph is worth 12×. Collision against the 100k-triangle terrain mesh is only 1.3 ms;
 the terrain is not the cost.
+
+### Contact stability
+
+`rigid_gap` (the contact-*generation* margin), **not** `dt`, is what keeps this stable. The 0.2
+used by `experiments/5_terrain_traversal` — a 12k-triangle mesh — makes each wheel here generate
+contacts against far more of the 100k triangles than `contacts.max_per_world` can hold; the surplus
+is dropped, the wheel penetrates, and driving into a pillar tunnels straight through it and then
+diverges. Driving into the `pillars` world's 0.9 m block at 1.75 m/s:
+
+| dt | gap | |
+|---|---|---|
+| 0.05 | 0.05 | exploded, z = −2.4 m |
+| **0.05** | **0.01** | **stable — stopped by the pillar** (the default) |
+| 0.05 | 0.005 | stable |
+| 0.02 | 0.2 | exploded, passed *through* the pillar |
+| 0.02 | 0.01 | stable |
+| 0.01 / 0.005 | 0.2 | stable |
+
+If it ever does diverge, `read_state()` raises immediately rather than letting a NaN pose reach the
+ray-cast kernel — a NaN origin in the mesh BVH faults the CUDA context ("unspecified launch
+failure") and kills the process somewhere unrelated to the cause.
 
 In the loop with publishing and ray-casting, the node sustains ~0.96× real time. A cloud is
 ~26k points ≈ 310 kB, comfortably under the ~6 MB Ouster clouds that trigger the Fast DDS

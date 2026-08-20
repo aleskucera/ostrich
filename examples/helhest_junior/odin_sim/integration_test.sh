@@ -20,18 +20,28 @@ ELEV_LOG=/tmp/odin_elev.log
     --ros-args -p world:="$WORLD" ) >"$SIM_LOG" 2>&1 &
 SIM=$!
 
+# Two overrides work around bugs in helhest_stack that this simulator is the first thing to hit.
+# Both fixes belong in that repo; they are overridden here so this test exercises the sim.
+#
+# joint_states_topic '' disables that subscription: elevation_node.py:1212 calls
+# joint_states_to_model() but never imports it (only condition_command, in_flight_history,
+# JOINT_NAMES, to_engine_order are imported from helhest.control.command), so the node dies with
+# NameError on the first /joint_states message. Nothing on the Odin path publishes that topic on
+# the real robot, which is why it has stayed hidden. Cost of disabling: the MPPI rollouts lose
+# their realized-wheel seed and replan from wheels-at-rest each frame.
+#
 # plan_batch 4095, not the node's 4096 default: odin_elevation.params.yaml sets plan_n_mu: 3,
 # MppiGpu requires n_mu to divide the batch, and nothing in helhest_stack sets a batch that
 # satisfies it -- so that params file as committed cannot start the node. 4095 is what its own
-# comment intends ("candidates drop 4096 -> 1365" = 4095/3). The upstream fix belongs in that
-# repo; it is overridden here so this test exercises the sim rather than their config.
+# comment intends ("candidates drop 4096 -> 1365" = 4095/3).
 ( source "$STACK/ros/dev-shell.sh" \
   && export PYTHONPATH="$STACK/ros/helhest_stack_ros:$PYTHONPATH" \
   && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   && exec python3 -m helhest_stack_ros.elevation_node --ros-args \
        --params-file "$STACK/ros/odin/odin_elevation.params.yaml" \
        -p use_sim_time:=true \
-       -p plan_batch:=4095 ) >"$ELEV_LOG" 2>&1 &
+       -p plan_batch:=4095 \
+       -p "joint_states_topic:=''" ) >"$ELEV_LOG" 2>&1 &
 ELEV=$!
 
 trap 'kill $SIM $ELEV 2>/dev/null; wait 2>/dev/null' EXIT

@@ -103,8 +103,8 @@ class OdinSimNode(Node):
     def _declare_params(self) -> dict:
         d = self.declare_parameter
         d("world", "pillars")
-        d("dt", 0.02)  # 1.3x realtime on an RTX A500 with graph capture; see bench.py
-        d("tick_rate", 50.0)
+        d("dt", 0.05)  # ~3x realtime on an RTX A500 with graph capture; see bench.py
+        d("tick_rate", 20.0)
         d("cloud_rate", 14.5)  # the real Odin's measured sweep rate
         d("real_time_factor", 1.0)
         d("odom_drift", 1.0)
@@ -172,9 +172,10 @@ class OdinSimNode(Node):
 
         if s.sim_time >= self._next_cloud:
             self._publish_cloud(stamp)
-            # Advance on the IDEAL grid, not from the current time. Ticks are 20 ms and the sweep
-            # period is 69 ms, so a deadline set from the overshoot loses the remainder every time
-            # and the sweep rate sags (measured: 12.5 Hz instead of 14.5).
+            # Advance on the IDEAL grid, not from the current time. The tick is a whole number of
+            # physics steps and the sweep period is 69 ms, so the two do not divide; a deadline set
+            # from the overshoot loses the remainder every time and the sweep rate sags (measured
+            # at a 20 ms tick: 12.5 Hz instead of 14.5).
             self._next_cloud += self.cloud_period
             if self._next_cloud <= s.sim_time:  # fell a whole period behind, e.g. graph capture
                 self._next_cloud = s.sim_time + self.cloud_period

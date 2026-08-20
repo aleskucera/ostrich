@@ -102,6 +102,7 @@ class OdinSim(BaseSimulator):
         friction_left_right: float = 0.8,
         friction_rear: float = 0.8,
         k_p: float = 250.0,
+        rigid_gap: float = 0.01,
     ):
         # build_model() runs inside BaseSimulator.__init__, so the scene parameters have to be in
         # place before we call up.
@@ -110,6 +111,7 @@ class OdinSim(BaseSimulator):
         self.friction_left_right = friction_left_right
         self.friction_rear = friction_rear
         self.k_p = k_p
+        self.rigid_gap = rigid_gap
         self.heightmap = None
         self.start = (0.0, 0.0, 0.0)
         self.goal = (0.0, 0.0)
@@ -127,7 +129,20 @@ class OdinSim(BaseSimulator):
 
     @override
     def build_model(self) -> newton.Model:
-        self.builder.rigid_gap = 0.2
+        # rigid_gap is the contact-GENERATION margin, and against a ~100k-triangle terrain mesh it
+        # is the difference between a stable sim and one that explodes. The 0.2 used by
+        # experiments/5_terrain_traversal (a 12k-triangle mesh) makes each wheel here generate
+        # contacts against far more triangles than contacts.max_per_world can hold; the surplus is
+        # dropped, the wheel penetrates, and driving into a pillar TUNNELS THROUGH it and then
+        # diverges. Measured driving into the pillars world's 0.9 m block at 1.75 m/s:
+        #   dt 0.05 gap 0.05  -> exploded (z = -2.4 m)
+        #   dt 0.05 gap 0.01  -> stopped by the pillar, stable   <- the default
+        #   dt 0.05 gap 0.005 -> stable
+        #   dt 0.02 gap 0.2   -> exploded (passed THROUGH the pillar, z = -1.6 m)
+        #   dt 0.02 gap 0.01  -> stable
+        #   dt 0.01 gap 0.2 / 0.01, dt 0.005 gap 0.2 -> stable
+        # So the gap decides it, not the timestep: a small gap is stable even at dt = 0.05.
+        self.builder.rigid_gap = self.rigid_gap
 
         self.heightmap, self.start, self.goal = world_mod.load_world(self.world_name)
         sx, sy, syaw = self.start
@@ -245,6 +260,16 @@ class OdinSim(BaseSimulator):
         ang_body = rot.T @ omega_w
         gravity_body = rot.T @ np.array([0.0, 0.0, GRAVITY])
 
+        if not (np.isfinite(pos_w).all() and np.isfinite(quat_w).all()):
+            # A diverged contact solve puts inf/NaN in the pose, and the very next thing that
+            # happens is the sensor ray-casting a mesh BVH from a NaN origin -- which faults the
+            # CUDA context ("unspecified launch failure") and takes the process down somewhere
+            # unrelated. Fail here instead, where the cause is still legible.
+            raise RuntimeError(
+                f"simulation diverged at t={self.sim_time:.2f}s: chassis pose {pos_w} {quat_w}. "
+                "Usually a contact blow-up -- try a smaller dt."
+            )
+
         wheels = [DOF_LEFT, DOF_RIGHT, DOF_REAR]
         return OdinState(
             sim_time=self.sim_time,
@@ -293,9 +318,10 @@ def default_engine_config() -> OstrichEngineConfig:
 def build_sim(
     *,
     world: str = "pillars",
-    dt: float = 0.02,
+    dt: float = 0.05,
     duration_seconds: float = 3600.0,
     terrain_mu: float = 0.8,
+    rigid_gap: float = 0.01,
     use_cuda_graph: bool = True,
     engine_config: EngineConfig | None = None,
 ) -> OdinSim:
@@ -316,6 +342,7 @@ def build_sim(
         LoggingConfig(),
         world=world,
         terrain_mu=terrain_mu,
+        rigid_gap=rigid_gap,
     )
 
 
@@ -378,7 +405,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--world", default="pillars", choices=world_mod.WORLD_NAMES)
-    parser.add_argument("--dt", type=float, default=0.02)
+    parser.add_argument("--dt", type=float, default=0.05)
     parser.add_argument("--seconds", type=float, default=2.0)
     args = parser.parse_args()
     _selftest(args.world, args.dt, args.seconds)
