@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
+import os as _os
+import sys as _sys
 from typing import Literal
 
 import newton
@@ -61,6 +63,7 @@ class RenderingConfig:
                 num_frames=num_segments,
             )
         elif self.vis_type == "gl":
+            _warn_if_gl_pinned_to_nvidia()
             return newton.viewer.ViewerGL()
         elif self.vis_type == "null" or self.vis_type is None:
             return newton.viewer.ViewerNull(num_segments)
@@ -68,3 +71,36 @@ class RenderingConfig:
             raise ValueError(f"Unsupported rendering type: {self.vis_type}")
 
 
+def _warn_if_gl_pinned_to_nvidia() -> None:
+    """Warn when OpenGL is pinned to the NVIDIA GPU, which crashes GL runs on this hardware.
+
+    When CUDA graph launches and OpenGL contend for the same GPU, the NVIDIA driver's scheduler
+    can fail to invalidate an active compute QMD and kill the context:
+
+        NVRM: Xid 13, Graphics Exception: SKEDCHECK22_INVALIDATE_ACTIVE_QMD failed
+
+    The application only sees the wreckage one readback later -- "CUDA error 719: unspecified
+    launch failure" raised inside `wp.capture_launch`, which reads like a physics divergence and
+    is why this cost days to find. Measured on an RTX A500 laptop: any GL example dies within
+    ~60 s, `examples/helhest/lidar_teleop.py` included; headless never faults.
+
+    `__GLX_VENDOR_LIBRARY_NAME=nvidia` (standard NVIDIA-on-Hyprland boilerplate) is what forces
+    GLX onto the dGPU. Unsetting it renders on the integrated GPU and leaves the dGPU doing
+    compute only -- CUDA is unaffected, since it never goes through libglvnd. Nothing is lost:
+    ViewerGL does not need GL/CUDA interop.
+    """
+    if _os.environ.get("__GLX_VENDOR_LIBRARY_NAME", "").lower() != "nvidia":
+        return
+    print(
+        "\n"
+        "  WARNING: __GLX_VENDOR_LIBRARY_NAME=nvidia -- OpenGL is pinned to the NVIDIA GPU.\n"
+        "  GL + CUDA graphs on one GPU trips the driver's scheduler (Xid 13,\n"
+        "  SKEDCHECK22_INVALIDATE_ACTIVE_QMD) and kills the run after ~60 s with a\n"
+        "  misleading 'CUDA error 719'. Launch GL examples with GL on the iGPU instead:\n"
+        "\n"
+        "      ostrich-gl uv run python examples/...\n"
+        "\n"
+        "  Check for recurrences with:  journalctl -k | grep SKEDCHECK22\n"
+        "  Details:                    docs/getting-started/nvidia-gl-xid.md\n",
+        file=_sys.stderr,
+    )

@@ -28,6 +28,14 @@ Usage:
     # headless + write comparison plot/npz
     python -m examples.helhest_junior.replay_real --vis headless \
         --out /tmp/replay_18_04_51
+
+GL viewer -- run it with OpenGL on the INTEGRATED GPU:
+
+    ostrich-gl uv run python examples/helhest_junior/replay_real.py
+
+Pinned to the NVIDIA GPU, OpenGL contends with the CUDA graph launches and the driver kills
+the context after ~60 s; it surfaces as a bogus "CUDA error 719", not as the Xid it is.
+See docs/getting-started/nvidia-gl-xid.md.
 """
 import argparse
 import pathlib

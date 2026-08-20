@@ -28,6 +28,14 @@ Controls (same as control.py): I/K forward/back, J/L turn, SPACE pause, mouse or
 Headless self-test (no window; drives a script and prints per-scan hit stats):
 
     uv run python examples/helhest/lidar_teleop.py rendering=headless +selftest_steps=60 +sensor=odin
+
+GL viewer -- run it with OpenGL on the INTEGRATED GPU:
+
+    ostrich-gl uv run python examples/helhest/lidar_teleop.py
+
+Pinned to the NVIDIA GPU, OpenGL contends with the CUDA graph launches and the driver kills
+the context after ~60 s; it surfaces as a bogus "CUDA error 719", not as the Xid it is.
+See docs/getting-started/nvidia-gl-xid.md.
 """
 
 import pathlib

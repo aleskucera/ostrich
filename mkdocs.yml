@@ -10,6 +10,7 @@ nav:
     - Quick Start: getting-started/quickstart.md
     - First Simulation: getting-started/first-simulation.md
     - Configuration System: getting-started/configuration.md
+    - 'Troubleshooting: NVIDIA GL crashes': getting-started/nvidia-gl-xid.md
   - Theory:
     - Core Concepts: theory/core-concepts.md
     - Notation: theory/notation.md
