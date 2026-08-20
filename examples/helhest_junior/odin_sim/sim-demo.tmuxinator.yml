@@ -12,7 +12,7 @@
 #   tmuxinator start sim-demo
 #   WORLD=slalom tmuxinator start sim-demo
 #   WORLD=pocket ODOM_DRIFT=3 tmuxinator start sim-demo      # punish the localization
-#   VIEWER=true tmuxinator start sim-demo                    # + ostrich's GL reality window
+#   VIEWER=true tmuxinator start sim-demo                    # + GL window (SLOW: ~0.12x, see README)
 #   TELEOP=1 tmuxinator start sim-demo                       # drive it yourself with IJKL
 #   EXTRA='-p plan_actuate:=false' tmuxinator start sim-demo # plan but do not drive
 #

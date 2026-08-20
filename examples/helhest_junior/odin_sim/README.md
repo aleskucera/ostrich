@@ -183,11 +183,21 @@ better anyway, and pushing ~48k points per frame through ViewerGL's CUDA-GL inte
 the physics CUDA graph in the same context and faulted it ("unspecified launch failure") a few
 seconds into driving. Without the cloud the window costs a handful of body transforms per frame:
 
-| viewer configuration | result while driving |
-|---|---|
-| cloud + CUDA graphs | died at sim t 3–12 s |
-| no cloud, graphs off | 0.15× realtime — stable but unusable |
-| **no cloud, graphs on** | **1.00× realtime, 102 s / 1479 clouds, zero errors** |
+**`viewer:=true` is a slow-motion inspection mode, not the way to watch a normal run.** ViewerGL
+and CUDA graphs do not coexist in this process, so enabling the viewer disables the graph, and the
+graph is worth ~8×. Use RViz to watch a run at full speed — it draws the same ground truth.
+
+| configuration | driving | realtime |
+|---|---|---|
+| viewer + graphs | dies at sim t 3–12 s | — |
+| viewer, graphs off | stable | ~0.12× |
+| **no viewer, graphs on** | **stable (102 s / 1479 clouds)** | **1.00×** |
+
+The fault is CUDA 719, "unspecified launch failure", and it always surfaces on the *next* tick's
+readback, so it reads as a physics divergence rather than a graphics problem. Removing the point
+cloud raised the threshold a great deal (102 s solo) but did not remove it under the load of the
+full tmuxinator config. `examples/helhest/lidar_teleop.py` runs ViewerGL *and* graphs happily, so
+this is solvable — the difference has not been found yet.
 
 (Contact points are out for a second, independent reason: reading any `Contacts` buffer faults the
 context once the step is replayed from a graph. See `contact_probe.py`, which segfaults on that

@@ -11,13 +11,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WT="$(cd "$HERE/../../.." && pwd)"
 STACK="${STACK:-$HOME/projects/helhest_stack}"
 WORLD="${WORLD:-pillars}"
+VIEWER="${VIEWER:-false}"
 GOAL_X="${GOAL_X:-8.0}"
 SIM_LOG=/tmp/odin_sim.log
 ELEV_LOG=/tmp/odin_elev.log
 
 # The sim and the pipeline need different PYTHONPATHs, so each gets its own subshell.
 ( source "$WT/odin_env.sh" && exec python3 -m examples.helhest_junior.odin_sim.node \
-    --ros-args -p world:="$WORLD" ) >"$SIM_LOG" 2>&1 &
+    --ros-args -p world:="$WORLD" -p viewer:="$VIEWER" ) >"$SIM_LOG" 2>&1 &
 SIM=$!
 
 # Two overrides work around bugs in helhest_stack that this simulator is the first thing to hit.

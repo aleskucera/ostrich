@@ -73,7 +73,26 @@ class OdinSimNode(Node):
             f"building world={p['world']} dt={self.dt} "
             f"({self.steps_per_tick} steps/tick, tick {self.tick_period*1e3:.1f} ms)"
         )
-        self.sim = build_sim(world=p["world"], dt=self.dt, terrain_mu=p["terrain_mu"])
+        self.sim = build_sim(
+            world=p["world"],
+            dt=self.dt,
+            terrain_mu=p["terrain_mu"],
+            # ViewerGL and CUDA graphs do not coexist in this process: with both on, the context
+            # faults ("unspecified launch failure", CUDA 719) within 3-12 s, always surfacing on
+            # the next readback so it looks like a physics divergence. Measured in the full
+            # tmuxinator config (sim + elevation_node + rviz + rqt): graphs on -> dead at sim
+            # t 11.5 s; graphs off -> past 13.4 s clean. Removing the point cloud from the viewer
+            # raised the threshold a lot (102 s solo) but did not remove it under load.
+            #
+            # So the viewer costs the graph, and the graph is worth ~8x: 1.00x realtime without
+            # the viewer vs ~0.12x with it. `viewer:=true` is therefore a slow-motion inspection
+            # mode, not the way to watch a normal run -- use RViz for that, which draws the same
+            # ground truth at full speed.
+            #
+            # NOTE examples/helhest/lidar_teleop.py runs ViewerGL AND graphs happily, so this is
+            # solvable; the difference has not been found yet.
+            use_cuda_graph=not p["viewer"],
+        )
         self.sensor = OdinSensor(self.sim.model, 0, ODIN_MOUNT_XYZ, seed=p["seed"])
         self.odom = DriftingOdometry(drift=p["odom_drift"], seed=p["seed"])
         self._rng = np.random.default_rng(p["seed"] + 1)
