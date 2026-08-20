@@ -242,6 +242,33 @@ Practical consequences: **halving the speed helps as much as halving dt**, so a 
 `plan_wmax` reduces jitter too; and a native heightfield collider would not fix this, because the
 cause is temporal, not spatial.
 
+Cell size only matters once the wheel crosses more than one cell per step. At dt=0.02 the wheel
+advances 0.58 cells, so refining or coarsening the terrain changes nothing; at dt=0.05 it advances
+1.46 and coarser cells roughly halve the jitter.
+
+#### Why `examples/helhest/surface_drive.py` looks smooth
+
+It jitters too — about 5.6× less — and what is left is invisible for a fourth reason:
+
+| | dt | cell | adv/cell | z p-p | pitch p-p |
+|---|---|---|---|---|---|
+| this sim, old default | 0.05 | 0.06 | 1.46 | 24.2 mm | 4.34° |
+| `surface_drive` | 0.03 | 0.236 | 0.22 | 4.3 mm | 0.61° |
+| **this sim, now** | **0.02** | **0.06** | **0.58** | **1.9 mm** | **0.27°** |
+
+`surface.obj` scales to 30×30 m on a 128×128 grid, i.e. **0.236 m cells** — the wheel stays well
+inside one triangle per step — and it runs at **dt=0.03**. Those two compound to ~5×. Its surface
+also has 1.49 m of genuine relief, so a 4 mm artefact is 0.3% of the height the robot legitimately
+travels through.
+
+The fourth reason is the amplifier: `surface_drive` has **no lidar**. You watch the robot body,
+where 4 mm is sub-pixel. Here you watch a point cloud, and pitch is levered by range — at 10 m,
+0.61° displaces the far end of the cloud by 11 cm, while 4.34° displaces it by 76 cm. The cloud
+magnifies attitude error roughly a hundredfold, which is why this showed up in the Odin sim and
+never in the GL demo.
+
+At the current dt=0.02 default this sim is quieter than `surface_drive` itself.
+
 ### Contact stability
 
 `rigid_gap` (the contact-*generation* margin), **not** `dt`, is what keeps this stable. The 0.2
