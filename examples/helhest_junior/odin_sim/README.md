@@ -81,6 +81,45 @@ slower-than-wallclock sim correct rather than broken — the stack sees one cons
 motion in the body frame and integrates it, so error grows with distance driven and with turning,
 the way real SLAM drift does. See `odom.py`.
 
+## Watching it
+
+Two complementary views. They are not the same picture, and the difference is the point.
+
+**RViz — what the pipeline believes, next to what is true.** The node publishes a parallel
+ground-truth TF branch (`ground_truth:=true`, the default):
+
+| Topic / frame | |
+|---|---|
+| `world_gt` | root frame; carries an identity edge to `map` |
+| `world_gt → base_gt` | the robot's TRUE pose |
+| `/gt/robot` | `MarkerArray` of the real body geometry, read off the model itself |
+| `/gt/terrain` | the real heightmap as a latched cloud |
+
+`elevation_node` still owns `map → odom_odin → odin1_base_link`, so every TF edge keeps exactly one
+publisher. With both `base_gt` and `odin1_base_link` displayed, **the gap between the two axes is
+the localization drift**, accumulating live — which makes `odom_drift` a dial you can watch instead
+of infer. Without this, drift is invisible: the map slides around a robot that always looks right.
+
+```bash
+$EXEC bash -c 'source /opt/ros/jazzy/setup.bash && \
+    rviz2 -d ~/projects/helhest_stack/ros/helhest_stack_ros/rviz/odin_elevation.rviz'
+```
+
+The `map → world_gt` edge is identity, honest to a few centimetres: `elevation_node` bootstraps
+`map` from the first odometry sample and `DriftingOdometry` starts *on* truth. Separation that
+grows after startup is real error, not a frame offset.
+
+**The GL window — physical reality.** `-p viewer:=true` opens ostrich's own viewer on the same
+model: robot and wheel meshes, terrain, contact points, and the live ray hits coloured by range,
+with mouse orbit. This is the view that makes a contact bug obvious in seconds rather than as a
+CUDA fault three layers downstream.
+
+Because the node publishes `/clock`, **pausing the viewer (SPACE) freezes the entire pipeline
+coherently** — sim time stops, so `elevation_node` stops with it, and you can orbit a stopped
+instant with the perception state still consistent.
+
+GL works inside the Apptainer (verified: direct rendering, NVIDIA, OpenGL 4.6).
+
 ## Performance
 
 Measured on an RTX A500 laptop GPU (4 GiB) — i.e. the floor, not the ceiling:

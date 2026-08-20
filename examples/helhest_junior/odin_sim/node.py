@@ -37,12 +37,15 @@ from sensor_msgs.msg import JointState
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs.msg import PointField
 from tf2_ros import StaticTransformBroadcaster
+from tf2_ros import TransformBroadcaster
 
 from examples.helhest_junior.odin_sim import world as world_mod
+from examples.helhest_junior.odin_sim.groundtruth import GroundTruthPublisher
 from examples.helhest_junior.odin_sim.odom import DriftingOdometry
 from examples.helhest_junior.odin_sim.sensor import OdinSensor
 from examples.helhest_junior.odin_sim.sim import build_sim
 from examples.helhest_junior.odin_sim.sim import ODIN_MOUNT_XYZ
+from examples.helhest_junior.odin_sim.sim import quat_to_mat
 from examples.helhest_junior.odin_sim.sim import WHEEL_JOINT_NAMES
 
 BASE_FRAME = "odin1_base_link"
@@ -78,7 +81,9 @@ class OdinSimNode(Node):
 
         self.get_logger().info(
             f"world start={self.sim.start} goal={self.sim.goal} "
-            f"| {self.sensor.n_rays} live Odin rays | odom_drift={p['odom_drift']}"
+            f"| {self.sensor.n_rays} live Odin rays | odom_drift={p['odom_drift']} "
+            f"| ground_truth={'on' if p['ground_truth'] else 'off'} "
+            f"viewer={'on' if p['viewer'] else 'off'}"
         )
 
         self.pub_cloud = self.create_publisher(
@@ -97,8 +102,19 @@ class OdinSimNode(Node):
         self._static_tf = StaticTransformBroadcaster(self)
         self._publish_static_tf()
 
+        self._gt = None
+        if p["ground_truth"]:
+            self._gt = GroundTruthPublisher(
+                self, self.sim, self._static_tf, TransformBroadcaster(self)
+            )
+
+        self._viewer = bool(p["viewer"])
+        if self._viewer:
+            self.sim.enable_viewer()
+
         self._next_cloud = 0.0
         self._clouds = 0
+        self._last_cloud_world = None  # world-frame copy of the last scan, for the GL viewer
 
     def _declare_params(self) -> dict:
         d = self.declare_parameter
@@ -110,6 +126,8 @@ class OdinSimNode(Node):
         d("odom_drift", 1.0)
         d("terrain_mu", 0.8)
         d("seed", 0)
+        d("ground_truth", True)  # true pose + real terrain on a parallel TF branch, for RViz
+        d("viewer", False)  # ostrich's own GL window showing physical reality
         out = {
             k: self.get_parameter(k).value
             for k in (
@@ -121,6 +139,8 @@ class OdinSimNode(Node):
                 "odom_drift",
                 "terrain_mu",
                 "seed",
+                "ground_truth",
+                "viewer",
             )
         }
         if out["world"] not in world_mod.WORLD_NAMES:
@@ -169,9 +189,11 @@ class OdinSimNode(Node):
         self._publish_imu(s, stamp)
         self._publish_odom(s, stamp)
         self._publish_joints(s, stamp)
+        if self._gt is not None:
+            self._gt.publish(s, stamp)
 
         if s.sim_time >= self._next_cloud:
-            self._publish_cloud(stamp)
+            self._publish_cloud(stamp, s)
             # Advance on the IDEAL grid, not from the current time. The tick is a whole number of
             # physics steps and the sweep period is 69 ms, so the two do not divide; a deadline set
             # from the overshoot loses the remainder every time and the sweep rate sags (measured
@@ -179,10 +201,20 @@ class OdinSimNode(Node):
             self._next_cloud += self.cloud_period
             if self._next_cloud <= s.sim_time:  # fell a whole period behind, e.g. graph capture
                 self._next_cloud = s.sim_time + self.cloud_period
+        if self._viewer:
+            # Redraw every tick even though the cloud only refreshes at `cloud_rate`; the stale
+            # scan in between is exactly what a consumer of the real sensor sees too.
+            self.sim.render(s.sim_time, self._last_cloud_world)
         return s.sim_time
 
-    def _publish_cloud(self, stamp: TimeMsg) -> None:
+    def _publish_cloud(self, stamp: TimeMsg, s=None) -> None:
         pts = self.sensor.scan(self.sim.current_state)
+        if self._viewer and s is not None:
+            # The GL view is a world-frame scene; the published cloud is sensor-frame by contract.
+            rot = quat_to_mat(s.odin_quat)
+            self._last_cloud_world = (pts.astype(np.float64) @ rot.T + s.odin_pos).astype(
+                np.float32
+            )
         msg = PointCloud2()
         msg.header.stamp = stamp
         msg.header.frame_id = BASE_FRAME
@@ -297,8 +329,13 @@ def main(args=None) -> None:
     last_report = time.perf_counter()
     last_sim = 0.0
     try:
-        while rclpy.ok():
+        while rclpy.ok() and node.sim.viewer_running:
             rclpy.spin_once(node, timeout_sec=0.0)  # service /cmd_joints
+            if node.sim.viewer_paused:
+                # Redraw but do not step. /clock stops with us, so the whole pipeline freezes
+                # coherently instead of racing ahead of a stationary robot.
+                node.sim.render(node.sim.sim_time, node._last_cloud_world)
+                continue
             sim_t = node.tick()
 
             now = time.perf_counter()
@@ -316,6 +353,12 @@ def main(args=None) -> None:
                 last_report, last_sim = now, sim_t
     except KeyboardInterrupt:
         pass
+    except Exception:
+        # SIGTERM (how the test scripts and tmuxinator stop us) makes rclpy invalidate the context
+        # underneath a tick that is mid-publish. That is a clean stop, not a failure -- but only if
+        # the context really is gone; anything raised while ROS is still up is a genuine bug.
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
         if rclpy.ok():

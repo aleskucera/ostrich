@@ -85,6 +85,7 @@ class OdinState:
     gravity_body: np.ndarray  # (3,) specific force from gravity, device frame == accelerometer
     wheel_pos: np.ndarray  # (3,) rad, [left, right, rear]
     wheel_vel: np.ndarray  # (3,) rad/s, [left, right, rear]
+    body_q: np.ndarray  # (body_count, 7) true world transforms, for the ground-truth view
 
 
 class OdinSim(BaseSimulator):
@@ -193,6 +194,53 @@ class OdinSim(BaseSimulator):
             wp.array(np.asarray(cmd, np.float32).reshape(3), dtype=wp.float32, device=self.model.device),
         )
 
+    def enable_viewer(self) -> None:
+        """Open ostrich's GL window on this model -- the physical-reality view.
+
+        Complements RViz rather than duplicating it: RViz draws what the pipeline BELIEVES, in its
+        own drifted frame, while this draws where the robot and the terrain actually are, plus the
+        contact points. Because the node publishes /clock, pausing this window (SPACE) freezes sim
+        time and therefore the whole downstream pipeline coherently -- you can orbit around a
+        stopped instant with the perception state still consistent.
+        """
+        import newton
+
+        self.viewer = newton.viewer.ViewerGL()
+        self.viewer.set_model(self.model)
+        self._viewer_radii = None  # sized on first draw; the valid-return count varies per scan
+
+    def render(self, sim_time: float, points_world: np.ndarray | None = None) -> None:
+        """Draw one frame: robot, terrain, contacts, and the last ray hits coloured by range."""
+        if self.viewer is None:
+            return
+        self.viewer.begin_frame(sim_time)
+        self.viewer.log_state(self.current_state)
+        self.viewer.log_contacts(self.contacts, self.current_state)
+        if points_world is not None and len(points_world):
+            n = len(points_world)
+            dev = self.model.device
+            # ViewerGL's point kernel needs a per-point radius; the scalar overload never reaches it.
+            if self._viewer_radii is None or len(self._viewer_radii) < n:
+                self._viewer_radii = wp.full(n, 0.025, dtype=wp.float32, device=dev)
+            rng = np.linalg.norm(points_world - self.current_state.body_q.numpy()[0][:3], axis=1)
+            frac = np.clip(rng / 12.0, 0.0, 1.0)[:, None]
+            colors = (1.0 - frac) * np.array([1.0, 0.45, 0.1]) + frac * np.array([0.15, 0.45, 1.0])
+            self.viewer.log_points(
+                "odin",
+                wp.array(points_world, dtype=wp.vec3, device=dev),
+                radii=self._viewer_radii[:n],
+                colors=wp.array(colors.astype(np.float32), dtype=wp.vec3, device=dev),
+            )
+        self.viewer.end_frame()
+
+    @property
+    def viewer_running(self) -> bool:
+        return self.viewer is None or self.viewer.is_running()
+
+    @property
+    def viewer_paused(self) -> bool:
+        return self.viewer is not None and self.viewer.is_paused()
+
     @property
     def sim_time(self) -> float:
         """Seconds of physics actually executed.
@@ -237,14 +285,15 @@ class OdinSim(BaseSimulator):
 
     def read_state(self) -> OdinState:
         """Snapshot the chassis + wheels, resolved into the Odin device frame."""
-        body_q = self.current_state.body_q.numpy()[0]
+        body_q_all = self.current_state.body_q.numpy()
+        body_q = body_q_all[0]
         body_qd = self.current_state.body_qd.numpy()[0]
         joint_q = self.current_state.joint_q.numpy()
         joint_qd = self.current_state.joint_qd.numpy()
 
         pos_w = body_q[:3].astype(np.float64)
         quat_w = body_q[3:7].astype(np.float64)  # xyzw
-        rot = _quat_to_mat(quat_w)
+        rot = quat_to_mat(quat_w)
 
         # body_qd is [linear at the CoM, angular], both in world (newton State docs).
         v_com_w = body_qd[:3].astype(np.float64)
@@ -280,10 +329,11 @@ class OdinSim(BaseSimulator):
             gravity_body=gravity_body,
             wheel_pos=joint_q[wheels].astype(np.float64),
             wheel_vel=joint_qd[wheels].astype(np.float64),
+            body_q=body_q_all,
         )
 
 
-def _quat_to_mat(q: np.ndarray) -> np.ndarray:
+def quat_to_mat(q: np.ndarray) -> np.ndarray:
     """xyzw quaternion -> 3x3 rotation matrix."""
     x, y, z, w = q
     return np.array(
