@@ -215,7 +215,13 @@ class OdinSim(BaseSimulator):
             return
         self.viewer.begin_frame(sim_time)
         self.viewer.log_state(self.current_state)
-        self.viewer.log_contacts(self.contacts, self.current_state)
+        # NO log_contacts here. It reads the Contacts buffers, and in warp 1.13 any readback of
+        # those faults the CUDA context once the step is replayed from a graph -- the Python that
+        # rebinds `contacts` runs only during capture, so the handle left behind is stale. The
+        # fault is asynchronous, so it surfaces on the NEXT tick's read_state() rather than here,
+        # which is what made it look like a physics divergence. State arrays are safe because
+        # `current_state` is a stable object. Verified: with the viewer on this killed the node
+        # after ~12 s. Contact dots are the only thing lost.
         if points_world is not None and len(points_world):
             n = len(points_world)
             dev = self.model.device
