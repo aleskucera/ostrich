@@ -183,38 +183,61 @@ better anyway, and pushing ~48k points per frame through ViewerGL's CUDA-GL inte
 the physics CUDA graph in the same context and faulted it ("unspecified launch failure") a few
 seconds into driving. Without the cloud the window costs a handful of body transforms per frame:
 
-### The viewer fault — it is ostrich's, not this node's
+### The viewer fault — root cause: an NVIDIA driver GPU-scheduler exception
 
-ViewerGL plus CUDA graphs faults the CUDA context on this machine (CUDA 719, "unspecified launch
-failure", raised inside `wp.capture_launch` and surfacing on the *next* readback so it reads as a
-physics divergence). **Stock `examples/helhest/lidar_teleop.py` reproduces it on its own in ~64 s**,
-so it is not something this node introduced — everything this node does only changes how fast it
-gets there.
+The crash was never an ostrich or application bug. The kernel log names it exactly:
 
-The RMW turned out to be the biggest lever:
+```
+NVRM: Xid (PCI:0000:01:00): 13, Graphics Exception: SKEDCHECK22_INVALIDATE_ACTIVE_QMD failed
+NVRM: Xid 13, pid=..., name=python3, channel 0x...., Class 0000c7c0
+```
 
-| | time to fault |
+**Xid 13** is a graphics-engine exception; `SKEDCHECK22_INVALIDATE_ACTIVE_QMD` is the GPU
+*scheduler* failing to invalidate an **active QMD** — the descriptor for a compute grid launch.
+Class `0000c7c0` is the Ampere compute class. It fires when **CUDA graph launches and OpenGL
+contend for the same GPU**, which is why `compute-sanitizer` finds nothing, why warp's per-launch
+verification never flags a kernel (the fault is inside `wp.capture_launch`), and why it surfaces on
+the *next* readback looking like a physics divergence.
+
+It is not specific to this node: **stock `examples/helhest/lidar_teleop.py`, unpaused and actually
+stepping, reproduces it in ~64 s.** Headless never faults at all.
+
+Two changes remove the contention, and together they hold:
+
+| configuration | fault after |
 |---|---|
-| this node, Fast DDS | 7–9 s |
-| **this node, Zenoh** | **~63 s** |
-| stock `lidar_teleop.py` | ~64 s |
+| Fast DDS, GL pinned to the dGPU | 169 segments (~7 s) |
+| Zenoh, GL on dGPU | 1579 (~63 s) |
+| Fast DDS, GL on Intel iGPU | 1505 (~60 s) |
+| stock `lidar_teleop` | ~64 s |
+| **Zenoh + GL on Intel iGPU** | **3606+ segments (144 s+), clean** |
 
-So the demo runs Zenoh by default (`ZENOH=0` reverts), which is also what
-`helhest-singularity`'s README recommends for sim-only. That puts the viewer at parity with
-ostrich's own GL demo; the residual fault is upstream and affects both equally.
+1. **Zenoh instead of Fast DDS** (`ZENOH=0` reverts) — also what `helhest-singularity`'s README
+   recommends for sim-only. The real robot cannot use it.
+2. **Render on the Intel iGPU.** `__GLX_VENDOR_LIBRARY_NAME=nvidia` in the environment pins GL to
+   the dGPU even though this laptop has an Intel Arc iGPU and the NVIDIA is a display-less 3D
+   controller. Unsetting it leaves the dGPU doing compute only. Nothing is lost — ViewerGL's
+   `ENABLE_CUDA_INTEROP` is False in this build, so GL never needed the CUDA device.
 
-Ruled out along the way, each removed and re-tested, none of them the cause: the point cloud,
-`log_contacts`, varying array length, CUDA-GL interop (disabled in this build), VRAM, the mempool
-release threshold, per-tick device allocation, rclpy removed entirely, terrain mesh size, the
-ray-cast (disabled, chunked, and replaced with a native HFIELD collider), GPU idle starvation,
-`log_state` itself, and the loop structure (the viewer path now runs on
-`InteractiveSimulator.run()` regardless, which is the right structure).
+**If it still bites:** the driver was upgraded on 2026-08-19 (`nvidia-open-dkms`
+610.43.02 → 610.57.04) and 610.43.02 is still in `/var/cache/pacman/pkg/`, so a downgrade is a
+clean reversible test:
 
-One measurement caveat worth keeping: **GPU load modulates all of this.** With `elevation_node` and
-RViz running for hours the headless node degraded to 0.86× and faulted in ~5 s; on a clean GPU it
-is 0.96–0.98× with zero errors. Compare timings only against a comparable machine state.
+```bash
+sudo pacman -U /var/cache/pacman/pkg/nvidia-open-dkms-610.43.02-2-x86_64.pkg.tar.zst \
+               /var/cache/pacman/pkg/nvidia-utils-610.43.02-2-x86_64.pkg.tar.zst   # then reboot
+```
 
-For a run you actually want to watch, use RViz — it is unaffected and full speed.
+Watch for recurrences with `journalctl -k | grep SKEDCHECK22` — that is the ground truth, far
+better than the CUDA 719 the application sees.
+
+Ruled out along the way, each removed and re-tested, none the cause: the point cloud,
+`log_contacts`, varying array length, CUDA-GL interop, VRAM, the mempool release threshold,
+per-tick device allocation, rclpy entirely, terrain mesh size, the ray-cast (disabled, chunked, and
+replaced with a native HFIELD collider), GPU idle starvation, `log_state`, and the loop structure.
+**GPU load modulates time-to-fault heavily** — with `elevation_node` and RViz up for hours even the
+headless node fell to 0.86× and faulted in ~5 s, against 0.96–0.98× and zero errors on a clean GPU
+— so only compare timings at comparable machine state.
 
 ## Performance
 

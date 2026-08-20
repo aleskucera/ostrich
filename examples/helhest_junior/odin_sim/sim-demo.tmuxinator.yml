@@ -47,11 +47,24 @@
   zenoh   = (ENV['ZENOH'] || '1') != '0'
   dds     = zenoh ? "export RMW_IMPLEMENTATION=rmw_zenoh_cpp" : "export FASTRTPS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\" && export FASTDDS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\""
 
+  # Render GL on the INTEL iGPU, not the NVIDIA dGPU. The crash that plagued the viewer is an
+  # NVIDIA driver fault -- "Xid 13, Graphics Exception: SKEDCHECK22_INVALIDATE_ACTIVE_QMD failed",
+  # the GPU scheduler failing to invalidate an active compute QMD -- raised when CUDA graph
+  # launches and OpenGL contend for the same GPU. It is not an ostrich bug: stock
+  # examples/helhest/lidar_teleop.py reproduces it in ~64 s by itself.
+  #
+  # This laptop has an Intel Arc iGPU and the NVIDIA is a display-less 3D controller, but
+  # __GLX_VENDOR_LIBRARY_NAME=nvidia in the environment pins GL to the dGPU. Unsetting it moves
+  # rendering to Intel and leaves the dGPU doing compute only. Nothing is lost: ViewerGL's
+  # ENABLE_CUDA_INTEROP is False in this build, so GL never needed to share the CUDA device.
+  # Measured with Fast DDS: 169 segments before the fault pinned to the dGPU, 1505 on the iGPU.
+  igpu    = "unset __GLX_VENDOR_LIBRARY_NAME"
+
   # Plain ROS + localhost discovery, for rviz / tf2_echo / rqt panes.
-  ros     = "source /opt/ros/jazzy/setup.bash && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && #{dds}"
+  ros     = "#{igpu} && source /opt/ros/jazzy/setup.bash && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && #{dds}"
 
   # The simulator: ostrich + newton + this worktree, NO use_sim_time (it is the clock source).
-  sim_env = "source \"#{repo}/odin_env.sh\" && #{dds}"
+  sim_env = "#{igpu} && source \"#{repo}/odin_env.sh\" && #{dds}"
   sim_args = "-p world:=#{world} -p odom_drift:=#{drift} -p viewer:=#{viewer}"
 
   # The pipeline under test: helhest_stack's dev-shell + its ros package.
