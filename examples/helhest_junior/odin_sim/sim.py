@@ -134,6 +134,15 @@ class OdinSim(BaseSimulator):
             # wp.synchronize() made it strike SOONER -- more synchronises, more releases.
             wp.set_mempool_release_threshold(dev, 1 << 30)  # hold up to 1 GiB
         self._wheel_cmd = wp.zeros(3, dtype=wp.float32, device=dev)
+        # Persistent staging buffers. Every per-tick wp.array()/.numpy() would otherwise allocate
+        # and free, and that allocator churn alongside a captured graph is the leading suspect for
+        # the CUDA 719 the GL viewer provokes. `.numpy()` on a CPU-side warp array is a view, not
+        # a copy, so reading through these costs nothing extra.
+        self._cmd_host = wp.zeros(3, dtype=wp.float32, device="cpu")
+        self._body_q_host = wp.zeros_like(self.current_state.body_q, device="cpu")
+        self._body_qd_host = wp.zeros_like(self.current_state.body_qd, device="cpu")
+        self._joint_q_host = wp.zeros_like(self.current_state.joint_q, device="cpu")
+        self._joint_qd_host = wp.zeros_like(self.current_state.joint_qd, device="cpu")
         self._target_buffer = wp.zeros_like(self.model.joint_target_vel)
         self._body_com = self.model.body_com.numpy()[0]
         self._mount = np.asarray(ODIN_MOUNT_XYZ, dtype=np.float64)
@@ -201,11 +210,14 @@ class OdinSim(BaseSimulator):
         wp.copy(self.control.joint_target_vel, self._target_buffer)
 
     def set_wheel_command(self, cmd: np.ndarray) -> None:
-        """Set target wheel velocities [left, right, rear] in rad/s, all-positive = forward."""
-        wp.copy(
-            self._wheel_cmd,
-            wp.array(np.asarray(cmd, np.float32).reshape(3), dtype=wp.float32, device=self.model.device),
-        )
+        """Set target wheel velocities [left, right, rear] in rad/s, all-positive = forward.
+
+        Copies through a PERSISTENT host staging array. `wp.array(..., device=cuda)` would allocate
+        and free device memory on every call, i.e. 50x a second for the lifetime of the run, and
+        that churn is exactly what can pull memory out from under a captured CUDA graph.
+        """
+        self._cmd_host.assign(np.asarray(cmd, np.float32).reshape(3))
+        wp.copy(self._wheel_cmd, self._cmd_host)
 
     def enable_viewer(self) -> None:
         """Open ostrich's GL window on this model -- the physical-reality view.
@@ -296,11 +308,17 @@ class OdinSim(BaseSimulator):
 
     def read_state(self) -> OdinState:
         """Snapshot the chassis + wheels, resolved into the Odin device frame."""
-        body_q_all = self.current_state.body_q.numpy()
+        # Into the persistent host buffers rather than `.numpy()`, which clones a fresh array per
+        # call (four allocations per tick, 50 times a second).
+        wp.copy(self._body_q_host, self.current_state.body_q)
+        wp.copy(self._body_qd_host, self.current_state.body_qd)
+        wp.copy(self._joint_q_host, self.current_state.joint_q)
+        wp.copy(self._joint_qd_host, self.current_state.joint_qd)
+        body_q_all = self._body_q_host.numpy()
         body_q = body_q_all[0]
-        body_qd = self.current_state.body_qd.numpy()[0]
-        joint_q = self.current_state.joint_q.numpy()
-        joint_qd = self.current_state.joint_qd.numpy()
+        body_qd = self._body_qd_host.numpy()[0]
+        joint_q = self._joint_q_host.numpy()
+        joint_qd = self._joint_qd_host.numpy()
 
         pos_w = body_q[:3].astype(np.float64)
         quat_w = body_q[3:7].astype(np.float64)  # xyzw

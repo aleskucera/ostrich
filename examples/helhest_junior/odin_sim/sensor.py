@@ -134,6 +134,11 @@ class OdinSensor:
         self._dists = wp.zeros(self.n_rays, dtype=wp.float32, device=dev)
         self._points = wp.zeros(self.n_rays, dtype=wp.vec3, device=dev)
         self._valid = wp.zeros(self.n_rays, dtype=wp.int32, device=dev)
+        # Persistent host staging, so a scan allocates nothing. `.numpy()` clones a new array per
+        # call; that churn alongside a captured CUDA graph is the leading suspect for the 719 the
+        # GL viewer provokes. `.numpy()` on a CPU warp array is a view, so this costs nothing.
+        self._points_host = wp.zeros(self.n_rays, dtype=wp.vec3, device="cpu")
+        self._valid_host = wp.zeros(self.n_rays, dtype=wp.int32, device="cpu")
         self._seed = seed
 
     def scan(self, state) -> np.ndarray:
@@ -171,8 +176,10 @@ class OdinSensor:
             device=m.device,
         )
         # PointCloud2.data is a host buffer regardless, so the readback is not an extra cost.
-        pts = self._points.numpy()
-        return np.ascontiguousarray(pts[self._valid.numpy() == 1], np.float32)
+        wp.copy(self._points_host, self._points)
+        wp.copy(self._valid_host, self._valid)
+        pts = self._points_host.numpy()
+        return np.ascontiguousarray(pts[self._valid_host.numpy() == 1], np.float32)
 
 
 def _selftest(world: str) -> None:
