@@ -405,8 +405,17 @@ class OdinViewerSim(_OdinScene, InteractiveSimulator):
         # zero: /clock republishes a frozen stamp and the cloud, which is scheduled on sim time,
         # is emitted exactly once.
         self._steps += self.steps_per_segment
+
+    @override
+    def _render(self, segment_num: int):
+        # The ROS work (readback, publish, ray-cast) happens HERE, not straight after
+        # _run_simulation_segment, because that is exactly where lidar_teleop.py issues its scan:
+        # after the segment, inside the render pass that ends with wp.synchronize(). Hooking in
+        # right after wp.capture_launch instead put a device->host readback and a ray-cast kernel
+        # between the graph launch and the frame, which lidar_teleop never does.
         if self.on_segment is not None:
             self.on_segment()
+        super()._render(segment_num)
 
 
 

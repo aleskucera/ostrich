@@ -14,6 +14,10 @@ in the model/engine and lidar_teleop differs somewhere else again.
 
 from __future__ import annotations
 
+import os
+
+SCAN = os.environ.get("BISECT_SCAN", "1") not in ("", "0")
+
 from typing import override
 
 import newton
@@ -32,6 +36,8 @@ from examples.helhest_junior.odin_sim.sim import default_engine_config
 from examples.helhest_junior.odin_sim.sim import DOF_LEFT
 from examples.helhest_junior.odin_sim.sim import DOF_REAR
 from examples.helhest_junior.odin_sim.sim import DOF_RIGHT
+from examples.helhest_junior.odin_sim.sim import ODIN_MOUNT_XYZ
+from examples.helhest_junior.odin_sim.sensor import OdinSensor
 
 
 class OdinInteractive(InteractiveSimulator):
@@ -46,6 +52,20 @@ class OdinInteractive(InteractiveSimulator):
         self._target_buffer = wp.zeros_like(self.model.joint_target_vel)
         self._cmd_host.assign(np.array([5.0, 1.0, 3.0], np.float32))  # drive and turn
         wp.copy(self._wheel_cmd, self._cmd_host)
+        # SCAN, with no ROS anywhere in the process. This is the last two-way split: the good loop
+        # survives without it, so if it faults here the ray-cast is the cause; if it survives,
+        # rclpy is.
+        self._sensor = OdinSensor(self.model, 0, ODIN_MOUNT_XYZ) if SCAN else None
+        self._next_scan = 0.0
+
+    @override
+    def _render(self, segment_num: int):
+        if self._sensor is not None:
+            t = segment_num * self.steps_per_segment * self.clock.dt
+            if t >= self._next_scan:
+                self._sensor.scan(self.current_state)  # same 14.5 Hz the node uses
+                self._next_scan = t + 1.0 / 14.5
+        super()._render(segment_num)
 
     @override
     def build_model(self) -> newton.Model:

@@ -38,10 +38,14 @@
   drift   = ENV['ODOM_DRIFT'] || '1.0'
   viewer  = ENV['VIEWER'] || 'false'
 
-  # Same Fast DDS shared-memory profile every other helhest pane uses. Our clouds are ~310 kB so
-  # they would not hit the fragmentation drop documented in helhest_stack/ros/README.md, but every
-  # participant must agree on the profile, and this keeps headroom if the ray table grows.
-  dds     = "export FASTRTPS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\" && export FASTDDS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\""
+  # ZENOH, not Fast DDS. helhest-singularity's own README calls Zenoh "highly recommended for
+  # sim-only", and here it is measurable: ostrich's ViewerGL + CUDA graphs faults the CUDA context
+  # (CUDA 719) on this machine regardless of this node -- stock examples/helhest/lidar_teleop.py
+  # reproduces it in ~64 s by itself -- and the RMW decides how fast this node gets there. Under
+  # Fast DDS it faulted in 7-9 s; under Zenoh it lasts ~63 s, i.e. parity with the stock demo.
+  # ZENOH=0 goes back to Fast DDS (needed to talk to the real robot, which does not run Zenoh).
+  zenoh   = (ENV['ZENOH'] || '1') != '0'
+  dds     = zenoh ? "export RMW_IMPLEMENTATION=rmw_zenoh_cpp" : "export FASTRTPS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\" && export FASTDDS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\""
 
   # Plain ROS + localhost discovery, for rviz / tf2_echo / rqt panes.
   ros     = "source /opt/ros/jazzy/setup.bash && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && #{dds}"
@@ -89,13 +93,19 @@ name: sim-demo
 root: <%= repo %>
 
 windows:
+<% if zenoh %>
+  # Zenoh needs its router up before anything connects; the other panes sleep past it.
+  - zenohd:
+      panes:
+        - <%= exec_sh %> bash -c '<%= ros %> && ros2 run rmw_zenoh_cpp rmw_zenohd; exec bash'
+<% end %>
   - demo:
       layout: main-vertical
       panes:
         - sim:
-          - <%= exec_sh %> bash -c '<%= sim_env %> && echo "WORLD=<%= world %> ODOM_DRIFT=<%= drift %> VIEWER=<%= viewer %>" && python3 -m examples.helhest_junior.odin_sim.node --ros-args <%= sim_args %>; exec bash'
+          - <%= exec_sh %> bash -c '<%= sim_env %> && echo "WORLD=<%= world %> ODOM_DRIFT=<%= drift %> VIEWER=<%= viewer %>" && <%= zenoh ? 'sleep 6 && ' : '' %>python3 -m examples.helhest_junior.odin_sim.node --ros-args <%= sim_args %>; exec bash'
         - node:
-          - <%= exec_sh %> bash -c '<%= dev %> && python3 -m helhest_stack_ros.elevation_node <%= args %>; exec bash'
+          - <%= exec_sh %> bash -c '<%= dev %> && <%= zenoh ? 'sleep 6 && ' : '' %>python3 -m helhest_stack_ros.elevation_node <%= args %>; exec bash'
         - rviz:
           - <%= exec_sh %> bash -c '<%= ros %> && rviz2 -d "<%= stack %>/ros/helhest_stack_ros/rviz/odin_elevation.rviz" --ros-args -p use_sim_time:=true; exec bash'
         # Localization error as a NUMBER, live. odin_gt is the TRUE device pose and
