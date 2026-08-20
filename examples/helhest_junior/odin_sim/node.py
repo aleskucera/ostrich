@@ -85,10 +85,12 @@ class OdinSimNode(Node):
             world=p["world"],
             dt=self.dt,
             terrain_mu=p["terrain_mu"],
-            # Graphs OFF while the GL viewer is on. This is the only configuration measured
-            # stable; see the block comment above main() for everything that was ruled out.
-            # ODIN_FORCE_GRAPH=1 overrides it for anyone continuing the investigation.
-            use_cuda_graph=(not p["viewer"]) or _env_flag("ODIN_FORCE_GRAPH"),
+            # Graphs stay ON in both modes. With the viewer, the loop comes from
+            # InteractiveSimulator.run() (see OdinViewerSim) -- a hand-written loop is what faulted
+            # the context, not the graph.
+            viewer=p["viewer"],
+            terrain_stride=p["terrain_stride"],
+            terrain_kind=p["terrain_kind"],
         )
         self.sensor = OdinSensor(self.sim.model, 0, ODIN_MOUNT_XYZ, seed=p["seed"])
         self.odom = DriftingOdometry(drift=p["odom_drift"], seed=p["seed"])
@@ -124,8 +126,6 @@ class OdinSimNode(Node):
             )
 
         self._viewer = bool(p["viewer"])
-        if self._viewer:
-            self.sim.enable_viewer()
 
         self._next_cloud = 0.0
         self._next_frame = 0.0
@@ -140,6 +140,8 @@ class OdinSimNode(Node):
         d("real_time_factor", 1.0)
         d("odom_drift", 1.0)
         d("terrain_mu", 0.8)
+        d("terrain_stride", 1)  # coarsen the terrain mesh (collision AND ray-cast)
+        d("terrain_kind", "mesh")  # "hfield" (native collider) or "mesh"
         d("seed", 0)
         d("ground_truth", True)  # true pose + real terrain on a parallel TF branch, for RViz
         d("viewer", False)  # ostrich's own GL window showing physical reality
@@ -153,6 +155,8 @@ class OdinSimNode(Node):
                 "real_time_factor",
                 "odom_drift",
                 "terrain_mu",
+                "terrain_stride",
+                "terrain_kind",
                 "seed",
                 "ground_truth",
                 "viewer",
@@ -194,8 +198,11 @@ class OdinSimNode(Node):
 
     def tick(self) -> float:
         """Advance one tick of physics and publish. Returns the sim time after the tick."""
-        self.sim.set_wheel_command(self._cmd)
-        self.sim.step_many(self.steps_per_tick)
+        if not self._viewer:
+            # Under the viewer, InteractiveSimulator.run() has already stepped this segment and
+            # calls us afterwards; here we own the stepping.
+            self.sim.set_wheel_command(self._cmd)
+            self.sim.step_many(self.steps_per_tick)
 
         s = self.sim.read_state()
         stamp = _stamp(s.sim_time)
@@ -216,11 +223,6 @@ class OdinSimNode(Node):
             self._next_cloud += self.cloud_period
             if self._next_cloud <= s.sim_time:  # fell a whole period behind, e.g. graph capture
                 self._next_cloud = s.sim_time + self.cloud_period
-        if self._viewer and s.sim_time >= self._next_frame:
-            # 30 Hz, not every tick. The window looks identical and each tick costs less, which is
-            # what leaves the GPU the idle it needs (see the margin in main()).
-            self.sim.render(s.sim_time)
-            self._next_frame = s.sim_time + VIEWER_FRAME_PERIOD
         return s.sim_time
 
     def _publish_cloud(self, stamp: TimeMsg) -> None:
@@ -334,63 +336,55 @@ def _rpy_to_quat(roll: float, pitch: float, yaw: float) -> tuple[float, float, f
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = OdinSimNode()
+
+    if node._viewer:
+        # ostrich's own loop owns stepping, pacing and rendering; we hook in per segment to do the
+        # ROS work. This structure is the one measured stable with ViewerGL and CUDA graphs
+        # together (lidar_teleop.py uses it); a hand-written loop faults the context.
+        def on_segment():
+            node.sim.set_wheel_command(node._cmd)
+            rclpy.spin_once(node, timeout_sec=0.0)  # service /cmd_joints
+            node.tick()  # publish everything for the segment just stepped
+
+        node.sim.on_segment = on_segment
+        try:
+            node.sim.run()
+        except KeyboardInterrupt:
+            pass
+        except Exception:
+            if rclpy.ok():
+                raise
+        finally:
+            node.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
+        return
+
     period = node.tick_period / max(node.rtf, 1e-6)
     next_due = time.perf_counter()
     last_report = time.perf_counter()
     last_sim = 0.0
     ticks = 0
-    verify_at = int(os.environ.get("ODIN_VERIFY_CUDA", "0"))  # diagnostic; see below
-    # Only the viewer needs the yield; headless the loop is not GPU-saturated and sleeping would
-    # just throw away throughput.
-    # GPU-idle guarantee, only needed when the GL viewer is drawing. A loop that never sleeps
-    # keeps the GPU permanently busy, and sustained saturation plus ViewerGL's draws faults the
-    # CUDA context (CUDA 719, inside the graph replay). Measured on this box: flat out -> dead in
-    # 3-16 s; a flat 4 ms floor -> dead at 26 s; a period giving ~20-25% idle -> 90 s+ clean.
-    #
-    # So rather than a fixed sleep, track what a tick actually costs and never schedule them
-    # closer than cost * IDLE_MARGIN. That self-tunes: on this laptop it settles near 0.75x, on a
-    # GPU fast enough to do a tick in well under the budget it stays at the full rate.
-    idle_margin = 1.3 if node._viewer else 0.0
-    tick_cost = 0.0  # EMA of the wall time one tick takes
+    verify_at = int(os.environ.get("ODIN_VERIFY_CUDA", "0"))  # diagnostic
     try:
-        while rclpy.ok() and node.sim.viewer_running:
+        while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.0)  # service /cmd_joints
-            if node.sim.viewer_paused:
-                # Redraw but do not step. /clock stops with us, so the whole pipeline freezes
-                # coherently instead of racing ahead of a stationary robot.
-                node.sim.render(node.sim.sim_time)
-                continue
-            tick_t0 = time.perf_counter()
             sim_t = node.tick()
             ticks += 1
-            if idle_margin and ticks > SETTLE_TICKS:
-                # Skip the opening ticks: they carry graph capture and kernel compilation, and a
-                # single multi-second sample would poison the average and pace the loop to a crawl.
-                cost = time.perf_counter() - tick_t0
-                tick_cost = cost if tick_cost == 0.0 else 0.9 * tick_cost + 0.1 * cost
             if verify_at and ticks == verify_at:
-                # Diagnostic: warp checks the CUDA context after every launch, so a fault reports
-                # at the launch that CAUSED it instead of at the next readback. Cannot be on during
-                # graph capture, hence arming it a few ticks in, once the graph exists.
+                # warp checks the context after every launch, so a fault reports at the launch
+                # that caused it rather than at the next readback. Cannot be on during capture.
                 import warp as wp
 
                 wp.config.verify_cuda = True
                 node.get_logger().warn(f"CUDA error verification ON from tick {ticks}")
 
             now = time.perf_counter()
-            # Never schedule ticks closer than a tick actually costs plus the idle margin.
-            # Capped, so a transient stall can never wedge the loop at a crawl.
-            next_due += min(max(period, tick_cost * idle_margin), period * MAX_STRETCH)
+            next_due += period
             if now < next_due:
                 time.sleep(next_due - now)
             else:
-                # Overrun: resync instead of sprinting to catch up -- but STILL yield. A loop that
-                # never sleeps keeps the GPU permanently busy, and sustained saturation is what
-                # faults the CUDA context when the GL viewer is also drawing (CUDA 719). Measured:
-                # flat out -> dead in 3-16 s; the same loop with a per-iteration sleep floor ->
-                # 90 s clean. ostrich's own InteractiveSimulator never hits this because
-                # _pace_real_time() sleeps between frames.
-                next_due = now
+                next_due = now  # overrun: resync instead of sprinting to catch up
 
             if now - last_report >= 5.0:
                 achieved = (sim_t - last_sim) / (now - last_report)
@@ -401,9 +395,8 @@ def main(args=None) -> None:
     except KeyboardInterrupt:
         pass
     except Exception:
-        # SIGTERM (how the test scripts and tmuxinator stop us) makes rclpy invalidate the context
-        # underneath a tick that is mid-publish. That is a clean stop, not a failure -- but only if
-        # the context really is gone; anything raised while ROS is still up is a genuine bug.
+        # SIGTERM invalidates the rclpy context underneath a tick that is mid-publish. Clean stop,
+        # but only if the context really is gone.
         if rclpy.ok():
             raise
     finally:

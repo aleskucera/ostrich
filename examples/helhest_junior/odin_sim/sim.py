@@ -11,6 +11,8 @@ TF is identity and everything this module reports for "odin" is in that frame.
 
 from __future__ import annotations
 
+import os as _os
+
 from dataclasses import dataclass
 from typing import override
 
@@ -26,6 +28,7 @@ from ostrich import NewtonRaphsonConfig
 from ostrich import OstrichEngineConfig
 from ostrich import RenderingConfig
 from ostrich import SimulationConfig
+from ostrich import InteractiveSimulator
 from ostrich.simulation import BaseSimulator
 
 try:
@@ -88,8 +91,13 @@ class OdinState:
     body_q: np.ndarray  # (body_count, 7) true world transforms, for the ground-truth view
 
 
-class OdinSim(BaseSimulator):
-    """Helhest Junior on a heightmap world, stepped one dt at a time."""
+class _OdinScene:
+    """The Helhest Junior scene and its behaviour, independent of which loop drives it.
+
+    Mixed into BaseSimulator for the headless node (its own loop, 1.00x realtime) and into
+    InteractiveSimulator for the viewer, whose run() is the only structure measured stable with
+    ViewerGL and CUDA graphs together -- see viewer_bisect2.py and the README.
+    """
 
     def __init__(
         self,
@@ -104,6 +112,8 @@ class OdinSim(BaseSimulator):
         friction_rear: float = 0.8,
         k_p: float = 250.0,
         rigid_gap: float = 0.01,
+        terrain_stride: int = 1,
+        terrain_kind: str = "mesh",
     ):
         # build_model() runs inside BaseSimulator.__init__, so the scene parameters have to be in
         # place before we call up.
@@ -113,6 +123,8 @@ class OdinSim(BaseSimulator):
         self.friction_rear = friction_rear
         self.k_p = k_p
         self.rigid_gap = rigid_gap
+        self.terrain_stride = terrain_stride
+        self.terrain_kind = terrain_kind
         self.heightmap = None
         self.start = (0.0, 0.0, 0.0)
         self.goal = (0.0, 0.0)
@@ -184,7 +196,12 @@ class OdinSim(BaseSimulator):
             friction_left_right=self.friction_left_right,
             friction_rear=self.friction_rear,
         )
-        world_mod.add_terrain(self.builder, self.heightmap, self.terrain_mu)
+        if self.terrain_kind == "hfield":
+            world_mod.add_terrain_heightfield(self.builder, self.heightmap, self.terrain_mu)
+        else:
+            world_mod.add_terrain(
+                self.builder, self.heightmap, self.terrain_mu, self.terrain_stride
+            )
 
         return self.builder.finalize_replicated(num_worlds=1)
 
@@ -362,6 +379,37 @@ class OdinSim(BaseSimulator):
         )
 
 
+class OdinSim(_OdinScene, BaseSimulator):
+    """Headless variant: the ROS node drives it from its own loop at 1.00x realtime."""
+
+
+class OdinViewerSim(_OdinScene, InteractiveSimulator):
+    """Viewer variant: ostrich's own run() owns the loop.
+
+    ViewerGL plus CUDA graphs faults the context (CUDA 719) from a hand-written loop -- reproduced
+    with ROS, without ROS, with and without the cloud, the scan, contacts, per-tick allocation and
+    a self-tuned idle margin. It does NOT fault under InteractiveSimulator.run(), which is what
+    examples/helhest/lidar_teleop.py uses (verified stepping, 643 segments clean, alongside
+    elevation_node and rviz). So the viewer path adopts that loop rather than fighting it.
+
+    `on_segment` is called once per stepped segment, which is where the node does its ROS work.
+    """
+
+    on_segment = None
+
+    @override
+    def _run_simulation_segment(self, segment_num: int):
+        super()._run_simulation_segment(segment_num)
+        # This loop steps through InteractiveSimulator, not through step()/step_many(), so the
+        # step counter behind `sim_time` has to be advanced here. Without it sim time stays at
+        # zero: /clock republishes a frozen stamp and the cloud, which is scheduled on sim time,
+        # is emitted exactly once.
+        self._steps += self.steps_per_segment
+        if self.on_segment is not None:
+            self.on_segment()
+
+
+
 def quat_to_mat(q: np.ndarray) -> np.ndarray:
     """xyzw quaternion -> 3x3 rotation matrix."""
     x, y, z, w = q
@@ -401,27 +449,36 @@ def build_sim(
     duration_seconds: float = 3600.0,
     terrain_mu: float = 0.8,
     rigid_gap: float = 0.01,
+    terrain_stride: int = 1,
+    terrain_kind: str = "mesh",
     use_cuda_graph: bool = True,
     engine_config: EngineConfig | None = None,
-) -> OdinSim:
+    viewer: bool = False,
+) -> OdinSim | OdinViewerSim:
     """An OdinSim with configs suitable for open-ended real-time running.
 
     `duration_seconds` only sizes the engine's log preallocation -- the node steps for as long as
     it likes.
     """
-    return OdinSim(
+    cls = OdinViewerSim if viewer else OdinSim
+    return cls(
         SimulationConfig(
             duration_seconds=duration_seconds,
             target_timestep_seconds=dt,
             num_worlds=1,
             use_cuda_graph=use_cuda_graph,
         ),
-        RenderingConfig(vis_type="null"),
+        # start_paused defaults to True; the node drives itself, so it must start running.
+        RenderingConfig(vis_type="gl", target_fps=30, real_time=True, start_paused=False)
+        if viewer
+        else RenderingConfig(vis_type="null"),
         engine_config or default_engine_config(),
         LoggingConfig(),
         world=world,
         terrain_mu=terrain_mu,
         rigid_gap=rigid_gap,
+        terrain_stride=terrain_stride,
+        terrain_kind=terrain_kind,
     )
 
 

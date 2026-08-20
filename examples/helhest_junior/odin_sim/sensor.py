@@ -43,7 +43,7 @@ _MISS = 1.0e10
 # "unspecified launch failure" inside the next graph replay, seconds later and nowhere near the
 # cause. Splitting it into several short launches does identical work and does not trip that.
 # lidar_teleop.py never hit this because its scene is boxes, not a 100k-triangle mesh.
-RAY_CHUNK = 8192
+RAY_CHUNK = 1_000_000  # single launch (chunking never helped; see README)
 
 
 @wp.kernel

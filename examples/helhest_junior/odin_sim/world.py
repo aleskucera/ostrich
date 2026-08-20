@@ -17,6 +17,7 @@ import sys
 
 import newton
 import numpy as np
+import warp as wp
 
 # helhest_stack is a sibling checkout, not a dependency of ostrich. Import it lazily with a
 # pointed error rather than letting a bare ModuleNotFoundError surface three frames deep.
@@ -42,19 +43,21 @@ def load_world(name: str) -> tuple[Heightmap, tuple[float, float, float], tuple[
     return builder(), start, goal
 
 
-def heightmap_to_mesh(hm: Heightmap) -> newton.Mesh:
+def heightmap_to_mesh(hm: Heightmap, stride: int = 1) -> newton.Mesh:
     """Triangulate a Heightmap into a Newton collision mesh, vertices ON the cell centres.
 
     The mesh therefore interpolates exactly the samples `Heightmap.sample` reads, and stops half
     a cell short of the heightmap's nominal border -- honest, since there is no data out there.
     Winding is CCW seen from +z, so face normals point up.
     """
-    ny, nx = hm.H.shape
-    xs = hm.x0 + (np.arange(nx) + 0.5) * hm.cell
-    ys = hm.y0 + (np.arange(ny) + 0.5) * hm.cell
+    H = hm.H[::stride, ::stride]
+    cell = hm.cell * stride
+    ny, nx = H.shape
+    xs = hm.x0 + (np.arange(nx) + 0.5) * cell
+    ys = hm.y0 + (np.arange(ny) + 0.5) * cell
     XX, YY = np.meshgrid(xs, ys)  # [ny, nx], matching H
 
-    vertices = np.column_stack([XX.ravel(), YY.ravel(), hm.H.ravel()]).astype(np.float32)
+    vertices = np.column_stack([XX.ravel(), YY.ravel(), H.ravel()]).astype(np.float32)
 
     # Two triangles per cell-centre quad. v(i, j) = i * nx + j.
     ii, jj = np.meshgrid(np.arange(ny - 1), np.arange(nx - 1), indexing="ij")
@@ -68,7 +71,13 @@ def heightmap_to_mesh(hm: Heightmap) -> newton.Mesh:
     return newton.Mesh(vertices, faces.flatten())
 
 
-def add_terrain(builder: newton.ModelBuilder, hm: Heightmap, mu: float) -> None:
+def add_terrain(
+    builder: newton.ModelBuilder,
+    hm: Heightmap,
+    mu: float,
+    stride: int = 1,
+    visible: bool = True,
+) -> None:
     """Add the heightmap as a static (density 0) collision mesh.
 
     `mu` combines with the wheels' own friction, so it is not on its own the effective wheel-ground
@@ -82,7 +91,7 @@ def add_terrain(builder: newton.ModelBuilder, hm: Heightmap, mu: float) -> None:
     """
     builder.add_shape_mesh(
         body=-1,
-        mesh=heightmap_to_mesh(hm),
+        mesh=heightmap_to_mesh(hm, stride),
         cfg=newton.ModelBuilder.ShapeConfig(
             density=0.0,
             has_shape_collision=True,
@@ -90,5 +99,52 @@ def add_terrain(builder: newton.ModelBuilder, hm: Heightmap, mu: float) -> None:
             ke=150.0,
             kd=150.0,
             kf=500.0,
+            is_visible=visible,
+        ),
+    )
+
+
+def add_terrain_heightfield(
+    builder: newton.ModelBuilder, hm: Heightmap, mu: float, visible: bool = True
+) -> None:
+    """Add the heightmap as newton's native HFIELD collider instead of a triangle mesh.
+
+    Why this exists: the Odin ray-cast tests every ray against every shape, and against a
+    ~100k-triangle terrain MESH that means a BVH descent per ray. Doing that at 14.5 Hz while
+    ViewerGL draws on the same GPU faults the CUDA context (CUDA 719). Time-to-crash scales with
+    mesh size -- 7.6 s at full resolution, 46 s at a quarter -- and the fault needs the scan;
+    hiding the terrain from the viewer changes nothing, so it is the traversal itself, not sharing.
+    A heightfield is walked with 2D DDA over the cells rather than a BVH, which removes that cost.
+
+    Contact quality is not a compromise: contact_probe.py measures HFIELD at or better than the
+    mesh at every timestep (8.7 mm vs 18.5 mm peak-to-peak at dt=0.05).
+
+    Geometry: newton lays a heightfield out with cols along x and rows along y
+    (`dx = 2*hx/(ncol-1)`, `dy = 2*hy/(nrow-1)`), which is exactly this Heightmap's [ny, nx]
+    layout, so the data goes across untransposed. The field is centred on its own origin, hence
+    the xform to the heightmap's centre.
+    """
+    ny, nx = hm.H.shape
+    z_min, z_max = float(hm.H.min()), float(hm.H.max())
+    if z_max - z_min < 1e-6:
+        z_max = z_min + 1.0  # a zero z-range is degenerate; flat data normalises to 0 anyway
+
+    hfield = newton.Heightfield(
+        data=np.ascontiguousarray(hm.H, np.float32),
+        nrow=ny,
+        ncol=nx,
+        hx=(nx - 1) * hm.cell / 2.0,
+        hy=(ny - 1) * hm.cell / 2.0,
+        min_z=z_min,
+        max_z=z_max,
+    )
+    builder.add_shape_heightfield(
+        xform=wp.transform(
+            wp.vec3(hm.x0 + nx * hm.cell / 2.0, hm.y0 + ny * hm.cell / 2.0, 0.0),
+            wp.quat_identity(),
+        ),
+        heightfield=hfield,
+        cfg=newton.ModelBuilder.ShapeConfig(
+            density=0.0, has_shape_collision=True, mu=mu, is_visible=visible
         ),
     )
