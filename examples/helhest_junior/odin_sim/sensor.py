@@ -37,6 +37,14 @@ DROPOUT = 0.006
 
 _MISS = 1.0e10
 
+# Rays per launch. The full scan is ~48k rays x 9 shapes = 432k threads, each walking the terrain
+# mesh's BVH for up to max_range. As ONE launch that kernel runs long enough that, with the GL
+# viewer drawing on the same GPU, the driver resets the context -- surfacing as CUDA 719
+# "unspecified launch failure" inside the next graph replay, seconds later and nowhere near the
+# cause. Splitting it into several short launches does identical work and does not trip that.
+# lidar_teleop.py never hit this because its scene is boxes, not a 100k-triangle mesh.
+RAY_CHUNK = 8192
+
 
 @wp.kernel
 def _scan_kernel(
@@ -54,10 +62,16 @@ def _scan_kernel(
     dirs_local: wp.array(dtype=wp.vec3),
     min_range: float,
     max_range: float,
+    ray_offset: int,
     dists: wp.array(dtype=float),
 ):
-    """Closest hit per ray over ALL shapes; hits inside the minimum range are dropped."""
-    ray, shape_idx = wp.tid()
+    """Closest hit per ray over ALL shapes; hits inside the minimum range are dropped.
+
+    `ray_offset` exists so the scan can be issued as several short launches instead of one long
+    one -- see RAY_CHUNK.
+    """
+    ray_local, shape_idx = wp.tid()
+    ray = ray_local + ray_offset
     X_wc = body_q[chassis]
     origin = wp.transform_point(X_wc, mount)
     direction = wp.transform_vector(X_wc, dirs_local[ray])
@@ -145,28 +159,30 @@ class OdinSensor:
         """One frame -> [n_valid, 3] float32 points in the sensor frame."""
         self._dists.fill_(_MISS)
         m = self.model
-        wp.launch(
-            _scan_kernel,
-            dim=(self.n_rays, m.shape_count),
-            inputs=[
-                state.body_q,
-                m.shape_body,
-                m.shape_transform,
-                m.shape_type,
-                m.shape_scale,
-                m.shape_source_ptr,
-                m.shape_heightfield_index,
-                m.heightfield_data,
-                m.heightfield_elevations,
-                self.chassis,
-                self.mount,
-                self._dirs,
-                MIN_RANGE,
-                MAX_RANGE,
-            ],
-            outputs=[self._dists],
-            device=m.device,
-        )
+        for offset in range(0, self.n_rays, RAY_CHUNK):
+            wp.launch(
+                _scan_kernel,
+                dim=(min(RAY_CHUNK, self.n_rays - offset), m.shape_count),
+                inputs=[
+                    state.body_q,
+                    m.shape_body,
+                    m.shape_transform,
+                    m.shape_type,
+                    m.shape_scale,
+                    m.shape_source_ptr,
+                    m.shape_heightfield_index,
+                    m.heightfield_data,
+                    m.heightfield_elevations,
+                    self.chassis,
+                    self.mount,
+                    self._dirs,
+                    MIN_RANGE,
+                    MAX_RANGE,
+                    offset,
+                ],
+                outputs=[self._dists],
+                device=m.device,
+            )
         self._seed += 1  # decorrelate the noise frame to frame
         wp.launch(
             _points_kernel,

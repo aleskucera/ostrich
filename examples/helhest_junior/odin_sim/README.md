@@ -183,31 +183,48 @@ better anyway, and pushing ~48k points per frame through ViewerGL's CUDA-GL inte
 the physics CUDA graph in the same context and faulted it ("unspecified launch failure") a few
 seconds into driving. Without the cloud the window costs a handful of body transforms per frame:
 
-**`viewer:=true` is a slow-motion inspection mode, not the way to watch a normal run.** ViewerGL
-and CUDA graphs do not coexist in this process, so enabling the viewer disables the graph, and the
-graph is worth ~8×. Use RViz to watch a run at full speed — it draws the same ground truth.
+**`viewer:=true` is a slow-motion inspection mode, not the way to watch a normal run.** With CUDA
+graphs on it faults the context (CUDA 719) after 3-30 s; with them off it is stable at ~0.14x.
+Use RViz to watch a run — it draws the same ground truth at full speed and has never faulted.
 
-| configuration | driving | realtime |
-|---|---|---|
-| viewer + graphs | dies at sim t 3–12 s | — |
-| viewer, graphs off | stable | ~0.12× |
-| **no viewer, graphs on** | **stable (102 s / 1479 clouds)** | **1.00×** |
+### The viewer fault — NOT SOLVED
 
-The fault is CUDA 719, "unspecified launch failure", and it always surfaces on the *next* tick's
-readback, so it reads as a physics divergence rather than a graphics problem. Removing the point
-cloud raised the threshold a great deal (102 s solo) but did not remove it under the load of the
-full tmuxinator config. `examples/helhest/lidar_teleop.py` runs ViewerGL *and* graphs happily, so
-this is solvable — the difference has not been found yet.
+The fault is inside `wp.capture_launch`: with `ODIN_VERIFY_CUDA` armed warp checks the context
+after every `wp.launch` and none ever errors, and the graph replay is the only GPU work it does not
+check. It surfaces on the *next* tick's readback, so it reads as a physics divergence.
 
-(Contact points are out for a second, independent reason: reading any `Contacts` buffer faults the
-context once the step is replayed from a graph. See `contact_probe.py`, which segfaults on that
-same readback.)
+Eliminated by measurement, none of them the cause:
 
-Because the node publishes `/clock`, **pausing the viewer (SPACE) freezes the entire pipeline
-coherently** — sim time stops, so `elevation_node` stops with it, and you can orbit a stopped
-instant with the perception state still consistent.
+| | |
+|---|---|
+| point cloud in the viewer | removed; still faults |
+| `log_contacts` | removed; still faults (real latent bug, separate) |
+| varying array length | fixed size; faulted sooner |
+| CUDA-GL interop | `ENABLE_CUDA_INTEROP = False` in this build |
+| VRAM | 441 MiB of 4096 |
+| mempool release threshold | set to 1 GiB; no change |
+| per-tick device allocation | persistent staging buffers; still faults |
+| rclpy / Fast-DDS | removed entirely; still faults |
+| terrain mesh size | 8x coarser; still faults |
+| ray-cast scan | disabled and chunked; still faults |
+| GPU idle starvation | self-tuning idle margin; still faults |
+| `log_state` | removed; a bare begin/end frame still faults |
 
-GL works inside the Apptainer (verified: direct rendering, NVIDIA, OpenGL 4.6).
+Two things that DO survive, both without the ROS node:
+
+* `viewer_bisect.py` with a fixed ~30 ms pace: 90 s clean, twice.
+* `viewer_bisect2.py` — the same world, robot, engine and viewer driven by ostrich's own
+  `InteractiveSimulator.run()`: clean.
+
+And `examples/helhest/lidar_teleop.py` runs ViewerGL with graphs happily *while* `elevation_node`
+and RViz are loaded, so this is not GPU contention. Note it starts PAUSED
+(`RenderingConfig.start_paused` defaults to True), so a casual run showing `Simulating: 0it` is
+stepping nothing and proves nothing — press SPACE first.
+
+The remaining lead is therefore the loop structure, since the two survivors both use
+`InteractiveSimulator` or its pacing and the ROS node uses neither. Restructuring the node's main
+loop onto `InteractiveSimulator` is the next thing to try; it is unproven with rclpy in the
+process. `ODIN_FORCE_GRAPH=1` reproduces the fault, `ODIN_VERIFY_CUDA=<tick>` arms the check.
 
 ## Performance
 

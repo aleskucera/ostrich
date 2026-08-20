@@ -26,6 +26,11 @@ from examples.helhest_junior.odin_sim.sim import build_sim
 
 seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 90.0
 stride = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+no_readback = len(sys.argv) > 3 and sys.argv[3] == "noread"
+# 5th arg: minimum wall-clock seconds per iteration. InteractiveSimulator paces with time.sleep()
+# and therefore leaves the GPU idle between frames; this loop otherwise runs flat out, and so does
+# the ROS node (it targets 1.0x, achieves 0.77x, so it always overruns and never sleeps).
+pace = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
 
 if stride > 1:
     # Coarsen the terrain so ViewerGL draws a small mesh instead of ~100k triangles. lidar_teleop
@@ -55,9 +60,13 @@ sim.set_wheel_command(np.array([5.0, 1.0, 3.0], np.float32))  # drive AND turn, 
 t0 = time.perf_counter()
 last = t0
 while time.perf_counter() - t0 < seconds and sim.viewer_running:
+    iter_t0 = time.perf_counter()
     sim.step_many(1)
-    sim.read_state()  # the readback that surfaces the fault in the node
+    if not no_readback:
+        sim.read_state()  # 4 device->host copies per tick; InteractiveSimulator does none
     sim.render(sim.sim_time)
+    if pace:
+        time.sleep(max(0.0, pace - (time.perf_counter() - iter_t0)))
     now = time.perf_counter()
     if now - last >= 5.0:
         print(f"sim t={sim.sim_time:6.2f}s wall={now - t0:6.1f}s", flush=True)

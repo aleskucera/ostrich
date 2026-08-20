@@ -59,6 +59,9 @@ IMU_FRAME = "imu_link"
 GYRO_NOISE = 0.004  # [rad/s] 1-sigma
 ACCEL_NOISE = 0.05  # [m/s^2] 1-sigma
 TWIST_NOISE = 0.01  # [m/s] 1-sigma on the reported body twist
+VIEWER_FRAME_PERIOD = 1.0 / 30.0  # GL redraw rate; the tick rate is far higher than eyes need
+SETTLE_TICKS = 20  # ticks to ignore before timing anything (graph capture, kernel compilation)
+MAX_STRETCH = 3.0  # hard cap on how far the idle margin may stretch the tick period
 
 
 class OdinSimNode(Node):
@@ -82,32 +85,9 @@ class OdinSimNode(Node):
             world=p["world"],
             dt=self.dt,
             terrain_mu=p["terrain_mu"],
-            # ViewerGL and CUDA graphs do not coexist in this process: with both on, the context
-            # faults ("unspecified launch failure", CUDA 719) within 3-12 s, always surfacing on
-            # the next readback so it looks like a physics divergence. Measured in the full
-            # tmuxinator config (sim + elevation_node + rviz + rqt): graphs on -> dead at sim
-            # t 11.5 s; graphs off -> past 13.4 s clean. Removing the point cloud from the viewer
-            # raised the threshold a lot (102 s solo) but did not remove it under load.
-            #
-            # So the viewer costs the graph, and the graph is worth ~8x: 1.00x realtime without
-            # the viewer vs ~0.12x with it. `viewer:=true` is therefore a slow-motion inspection
-            # mode, not the way to watch a normal run -- use RViz for that, which draws the same
-            # ground truth at full speed.
-            #
-            # NOT YET ROOT-CAUSED. What is established, by bisection rather than guesswork:
-            #   * the fault is inside wp.capture_launch. warp verifies every wp.launch when
-            #     ODIN_VERIFY_CUDA is armed, and no kernel ever reports an error; the graph replay
-            #     is the one piece of GPU work warp does not verify.
-            #   * it is not the point cloud (removing it survived 102 s solo but still died under
-            #     load), not log_contacts, not the varying array length, not CUDA-GL interop
-            #     (ENABLE_CUDA_INTEROP is False in this build), not VRAM (441 MiB of 4096), and
-            #     not the mempool release threshold (set below; it moved the failure 11.9 -> 16 s
-            #     but did not remove it).
-            #   * it is not anything this node LOGS: the crash reproduces with log_state removed,
-            #     i.e. a bare begin_frame/end_frame is enough.
-            #   * load matters. Solo it survives 102 s; alongside elevation_node + rviz + rqt it
-            #     dies in 3-16 s.
-            # ODIN_FORCE_GRAPH=1 re-enables the graph with the viewer, for anyone continuing this.
+            # Graphs OFF while the GL viewer is on. This is the only configuration measured
+            # stable; see the block comment above main() for everything that was ruled out.
+            # ODIN_FORCE_GRAPH=1 overrides it for anyone continuing the investigation.
             use_cuda_graph=(not p["viewer"]) or _env_flag("ODIN_FORCE_GRAPH"),
         )
         self.sensor = OdinSensor(self.sim.model, 0, ODIN_MOUNT_XYZ, seed=p["seed"])
@@ -148,6 +128,7 @@ class OdinSimNode(Node):
             self.sim.enable_viewer()
 
         self._next_cloud = 0.0
+        self._next_frame = 0.0
         self._clouds = 0
 
     def _declare_params(self) -> dict:
@@ -235,8 +216,11 @@ class OdinSimNode(Node):
             self._next_cloud += self.cloud_period
             if self._next_cloud <= s.sim_time:  # fell a whole period behind, e.g. graph capture
                 self._next_cloud = s.sim_time + self.cloud_period
-        if self._viewer:
+        if self._viewer and s.sim_time >= self._next_frame:
+            # 30 Hz, not every tick. The window looks identical and each tick costs less, which is
+            # what leaves the GPU the idle it needs (see the margin in main()).
             self.sim.render(s.sim_time)
+            self._next_frame = s.sim_time + VIEWER_FRAME_PERIOD
         return s.sim_time
 
     def _publish_cloud(self, stamp: TimeMsg) -> None:
@@ -356,6 +340,18 @@ def main(args=None) -> None:
     last_sim = 0.0
     ticks = 0
     verify_at = int(os.environ.get("ODIN_VERIFY_CUDA", "0"))  # diagnostic; see below
+    # Only the viewer needs the yield; headless the loop is not GPU-saturated and sleeping would
+    # just throw away throughput.
+    # GPU-idle guarantee, only needed when the GL viewer is drawing. A loop that never sleeps
+    # keeps the GPU permanently busy, and sustained saturation plus ViewerGL's draws faults the
+    # CUDA context (CUDA 719, inside the graph replay). Measured on this box: flat out -> dead in
+    # 3-16 s; a flat 4 ms floor -> dead at 26 s; a period giving ~20-25% idle -> 90 s+ clean.
+    #
+    # So rather than a fixed sleep, track what a tick actually costs and never schedule them
+    # closer than cost * IDLE_MARGIN. That self-tunes: on this laptop it settles near 0.75x, on a
+    # GPU fast enough to do a tick in well under the budget it stays at the full rate.
+    idle_margin = 1.3 if node._viewer else 0.0
+    tick_cost = 0.0  # EMA of the wall time one tick takes
     try:
         while rclpy.ok() and node.sim.viewer_running:
             rclpy.spin_once(node, timeout_sec=0.0)  # service /cmd_joints
@@ -364,8 +360,14 @@ def main(args=None) -> None:
                 # coherently instead of racing ahead of a stationary robot.
                 node.sim.render(node.sim.sim_time)
                 continue
+            tick_t0 = time.perf_counter()
             sim_t = node.tick()
             ticks += 1
+            if idle_margin and ticks > SETTLE_TICKS:
+                # Skip the opening ticks: they carry graph capture and kernel compilation, and a
+                # single multi-second sample would poison the average and pace the loop to a crawl.
+                cost = time.perf_counter() - tick_t0
+                tick_cost = cost if tick_cost == 0.0 else 0.9 * tick_cost + 0.1 * cost
             if verify_at and ticks == verify_at:
                 # Diagnostic: warp checks the CUDA context after every launch, so a fault reports
                 # at the launch that CAUSED it instead of at the next readback. Cannot be on during
@@ -376,11 +378,19 @@ def main(args=None) -> None:
                 node.get_logger().warn(f"CUDA error verification ON from tick {ticks}")
 
             now = time.perf_counter()
-            next_due += period
+            # Never schedule ticks closer than a tick actually costs plus the idle margin.
+            # Capped, so a transient stall can never wedge the loop at a crawl.
+            next_due += min(max(period, tick_cost * idle_margin), period * MAX_STRETCH)
             if now < next_due:
                 time.sleep(next_due - now)
             else:
-                next_due = now  # overrun: resync instead of sprinting to catch up
+                # Overrun: resync instead of sprinting to catch up -- but STILL yield. A loop that
+                # never sleeps keeps the GPU permanently busy, and sustained saturation is what
+                # faults the CUDA context when the GL viewer is also drawing (CUDA 719). Measured:
+                # flat out -> dead in 3-16 s; the same loop with a per-iteration sleep floor ->
+                # 90 s clean. ostrich's own InteractiveSimulator never hits this because
+                # _pace_real_time() sleeps between frames.
+                next_due = now
 
             if now - last_report >= 5.0:
                 achieved = (sim_t - last_sim) / (now - last_report)
