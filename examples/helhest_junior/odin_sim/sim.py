@@ -120,6 +120,19 @@ class OdinSim(BaseSimulator):
         super().__init__(simulation_config, rendering_config, engine_config, logging_config)
 
         dev = self.model.device
+        if dev.is_cuda and wp.is_mempool_enabled(dev):
+            # Stop the CUDA memory pool handing memory back to the OS. The pool releases on "the
+            # next call to stream, event, or device synchronize" once it holds more than this
+            # threshold, and the default is 0 -- so with anything allocating alongside us (the GL
+            # viewer especially) a synchronize can return memory that a CAPTURED CUDA GRAPH still
+            # holds baked pointers into. The next replay then dereferences freed memory and faults
+            # the context with CUDA 719 "unspecified launch failure".
+            #
+            # That is exactly the crash that made the viewer unusable: warp verifies every
+            # wp.launch and none of them ever reported an error, because the fault is inside
+            # wp.capture_launch, which is not verified. It also explains why adding a per-frame
+            # wp.synchronize() made it strike SOONER -- more synchronises, more releases.
+            wp.set_mempool_release_threshold(dev, 1 << 30)  # hold up to 1 GiB
         self._wheel_cmd = wp.zeros(3, dtype=wp.float32, device=dev)
         self._target_buffer = wp.zeros_like(self.model.joint_target_vel)
         self._body_com = self.model.body_com.numpy()[0]

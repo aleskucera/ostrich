@@ -22,6 +22,7 @@ wait for the clock it is itself supposed to produce.
 
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
@@ -46,6 +47,10 @@ from examples.helhest_junior.odin_sim.sensor import OdinSensor
 from examples.helhest_junior.odin_sim.sim import build_sim
 from examples.helhest_junior.odin_sim.sim import ODIN_MOUNT_XYZ
 from examples.helhest_junior.odin_sim.sim import WHEEL_JOINT_NAMES
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").lower() not in ("", "0", "false")
+
 
 BASE_FRAME = "odin1_base_link"
 ODOM_FRAME = "odom_odin"
@@ -89,9 +94,21 @@ class OdinSimNode(Node):
             # mode, not the way to watch a normal run -- use RViz for that, which draws the same
             # ground truth at full speed.
             #
-            # NOTE examples/helhest/lidar_teleop.py runs ViewerGL AND graphs happily, so this is
-            # solvable; the difference has not been found yet.
-            use_cuda_graph=not p["viewer"],
+            # NOT YET ROOT-CAUSED. What is established, by bisection rather than guesswork:
+            #   * the fault is inside wp.capture_launch. warp verifies every wp.launch when
+            #     ODIN_VERIFY_CUDA is armed, and no kernel ever reports an error; the graph replay
+            #     is the one piece of GPU work warp does not verify.
+            #   * it is not the point cloud (removing it survived 102 s solo but still died under
+            #     load), not log_contacts, not the varying array length, not CUDA-GL interop
+            #     (ENABLE_CUDA_INTEROP is False in this build), not VRAM (441 MiB of 4096), and
+            #     not the mempool release threshold (set below; it moved the failure 11.9 -> 16 s
+            #     but did not remove it).
+            #   * it is not anything this node LOGS: the crash reproduces with log_state removed,
+            #     i.e. a bare begin_frame/end_frame is enough.
+            #   * load matters. Solo it survives 102 s; alongside elevation_node + rviz + rqt it
+            #     dies in 3-16 s.
+            # ODIN_FORCE_GRAPH=1 re-enables the graph with the viewer, for anyone continuing this.
+            use_cuda_graph=(not p["viewer"]) or _env_flag("ODIN_FORCE_GRAPH"),
         )
         self.sensor = OdinSensor(self.sim.model, 0, ODIN_MOUNT_XYZ, seed=p["seed"])
         self.odom = DriftingOdometry(drift=p["odom_drift"], seed=p["seed"])
@@ -337,6 +354,8 @@ def main(args=None) -> None:
     next_due = time.perf_counter()
     last_report = time.perf_counter()
     last_sim = 0.0
+    ticks = 0
+    verify_at = int(os.environ.get("ODIN_VERIFY_CUDA", "0"))  # diagnostic; see below
     try:
         while rclpy.ok() and node.sim.viewer_running:
             rclpy.spin_once(node, timeout_sec=0.0)  # service /cmd_joints
@@ -346,6 +365,15 @@ def main(args=None) -> None:
                 node.sim.render(node.sim.sim_time)
                 continue
             sim_t = node.tick()
+            ticks += 1
+            if verify_at and ticks == verify_at:
+                # Diagnostic: warp checks the CUDA context after every launch, so a fault reports
+                # at the launch that CAUSED it instead of at the next readback. Cannot be on during
+                # graph capture, hence arming it a few ticks in, once the graph exists.
+                import warp as wp
+
+                wp.config.verify_cuda = True
+                node.get_logger().warn(f"CUDA error verification ON from tick {ticks}")
 
             now = time.perf_counter()
             next_due += period
