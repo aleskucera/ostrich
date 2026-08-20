@@ -20,12 +20,18 @@ ELEV_LOG=/tmp/odin_elev.log
     --ros-args -p world:="$WORLD" ) >"$SIM_LOG" 2>&1 &
 SIM=$!
 
+# plan_batch 4095, not the node's 4096 default: odin_elevation.params.yaml sets plan_n_mu: 3,
+# MppiGpu requires n_mu to divide the batch, and nothing in helhest_stack sets a batch that
+# satisfies it -- so that params file as committed cannot start the node. 4095 is what its own
+# comment intends ("candidates drop 4096 -> 1365" = 4095/3). The upstream fix belongs in that
+# repo; it is overridden here so this test exercises the sim rather than their config.
 ( source "$STACK/ros/dev-shell.sh" \
   && export PYTHONPATH="$STACK/ros/helhest_stack_ros:$PYTHONPATH" \
   && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   && exec python3 -m helhest_stack_ros.elevation_node --ros-args \
        --params-file "$STACK/ros/odin/odin_elevation.params.yaml" \
-       -p use_sim_time:=true ) >"$ELEV_LOG" 2>&1 &
+       -p use_sim_time:=true \
+       -p plan_batch:=4095 ) >"$ELEV_LOG" 2>&1 &
 ELEV=$!
 
 trap 'kill $SIM $ELEV 2>/dev/null; wait 2>/dev/null' EXIT

@@ -81,6 +81,26 @@ slower-than-wallclock sim correct rather than broken — the stack sees one cons
 motion in the body frame and integrates it, so error grows with distance driven and with turning,
 the way real SLAM drift does. See `odom.py`.
 
+## Performance
+
+Measured on an RTX A500 laptop GPU (4 GiB) — i.e. the floor, not the ceiling:
+
+| | step time | real-time factor |
+|---|---|---|
+| no graph, dt=0.005 | 70 ms | 0.07× |
+| no graph, dt=0.03 | 134 ms | 0.22× |
+| **graph, dt=0.02** | **15.5 ms** | **1.29×** |
+| graph, dt=0.03 | 15.5 ms | 1.94× |
+
+The solver is *launch-overhead* bound at Helhest's scale — 4 bodies through 16 Newton × 26 PCR
+iterations of tiny kernels — which is why step time is flat in dt and why capturing a whole tick
+into a CUDA graph is worth 12×. Collision against the 100k-triangle terrain mesh is only 1.3 ms;
+the terrain is not the cost.
+
+In the loop with publishing and ray-casting, the node sustains ~0.96× real time. A cloud is
+~26k points ≈ 310 kB, comfortably under the ~6 MB Ouster clouds that trigger the Fast DDS
+fragmentation problem documented in `helhest_stack/ros/README.md`.
+
 ## Self-tests
 
 ```bash
