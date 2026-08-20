@@ -27,12 +27,51 @@ tmuxinator start sim-demo
 WORLD=slalom tmuxinator start sim-demo
 WORLD=pocket ODOM_DRIFT=3 tmuxinator start sim-demo      # punish the localization
 VIEWER=true tmuxinator start sim-demo                    # + the GL reality window
+TELEOP=1 tmuxinator start sim-demo                       # drive it yourself with IJKL
 EXTRA='-p plan_actuate:=false' tmuxinator start sim-demo # plan but do not drive
 ```
 
 Panes: **sim**, **elevation_node**, **rviz2**, and **drift** — a live `tf2_echo odin_gt
 odin1_base_link`, i.e. the localization error as a number. Then `traj`, `shell`, `rqt` windows.
-Drive it by clicking *2D Nav Goal* in RViz.
+
+## Moving the robot
+
+The robot is **goal-driven**: it only moves when `elevation_node` publishes `/cmd_joints`, which
+only happens once it has a goal. Three ways to make it go:
+
+1. **RViz** — click *2D Nav Goal* (shortcut `g`), then click-and-drag to set position and heading.
+   The config's Fixed Frame is already `map`, which is what `elevation_node` expects.
+2. **A goal on the command line**, from the `shell` window:
+   ```bash
+   ros2 topic pub -1 /goal_pose geometry_msgs/msg/PoseStamped \
+     "{header: {frame_id: map}, pose: {position: {x: 8.0, y: 0.0}, orientation: {w: 1.0}}}"
+   ```
+3. **Drive it yourself** — `TELEOP=1` adds a `teleop` window: select it and hold a key.
+
+   | | |
+   |---|---|
+   | `i` / `k` | forward / back |
+   | `j` / `l` | turn left / right |
+   | `space` | stop now |
+   | `+` / `-` | speed scale |
+   | `q` | quit (publishes zeros) |
+
+   Same speeds and feel as `examples/helhest/lidar_teleop.py` — base 5.0 rad/s, turn 3.0,
+   rear = mean(L, R), accel 10 rad/s² up and 20 down — except the keys travel over ROS, so the
+   perception stack is live alongside and RViz shows what the robot sees as you drive.
+
+   `TELEOP=1` forces `plan_actuate:=false`: the planner and the keyboard would otherwise both
+   publish `/cmd_joints` and fight. Perception and planning still run and RViz still draws the
+   plan; it just does not drive.
+
+   **A terminal cannot see key releases**, so a held key is inferred from the terminal's own
+   auto-repeat — each press extends a `--hold-time` deadline (0.6 s, sized to bridge the ~0.5 s
+   delay before auto-repeat starts). Holding drives continuously, letting go coasts to a stop.
+   Raise it if holding stutters; with key-repeat off entirely each tap gives a 0.6 s pulse.
+
+Two things that make it look dead: `plan_wmin: 0.0` disables reverse, so it cannot back out of a
+dead end (matters in `pocket`); and the planner routes over the accumulated map, so give it a
+second or two of mapping before the first goal.
 
 Measured on `pillars`: drift reads ~1 mm while parked and ~3.7 cm after driving out to the pillar
 field at `ODOM_DRIFT=1`.

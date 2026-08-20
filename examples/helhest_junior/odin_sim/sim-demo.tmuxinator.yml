@@ -13,6 +13,7 @@
 #   WORLD=slalom tmuxinator start sim-demo
 #   WORLD=pocket ODOM_DRIFT=3 tmuxinator start sim-demo      # punish the localization
 #   VIEWER=true tmuxinator start sim-demo                    # + ostrich's GL reality window
+#   TELEOP=1 tmuxinator start sim-demo                       # drive it yourself with IJKL
 #   EXTRA='-p plan_actuate:=false' tmuxinator start sim-demo # plan but do not drive
 #
 # Worlds: gap, slalom, pillars, pocket, ridge, bumpy (helhest_stack's own WORLDS, so a run here is
@@ -74,7 +75,14 @@
   # `joint_states_topic:=` and refuses to start. A topic nobody publishes needs no quoting at all,
   # and elevation_node already tolerates that stream being silent.
   fixups  = '-p plan_batch:=4095 -p joint_states_topic:=/unused_by_sim'
-  args    = "--ros-args --params-file #{params} -p use_sim_time:=true #{fixups} #{ENV['EXTRA']}".strip
+
+  # TELEOP=1 hands /cmd_joints to the keyboard instead of the planner. plan_actuate:=false is
+  # forced, not merely suggested: both would publish to /cmd_joints and neither command would be
+  # what you think (helhest_stack's own calibrate_drive.py calls out the same hazard). Perception
+  # and planning still run and RViz still draws the plan -- it just does not drive.
+  teleop  = ENV['TELEOP'] && !ENV['TELEOP'].empty?
+  actuate = teleop ? '-p plan_actuate:=false' : ''
+  args    = "--ros-args --params-file #{params} -p use_sim_time:=true #{fixups} #{actuate} #{ENV['EXTRA']}".squeeze(' ').strip
 %>
 
 name: sim-demo
@@ -96,6 +104,13 @@ windows:
         # read the constant 0.11/0/0.10 mount offset with the drift buried inside it.)
         - drift:
           - <%= exec_sh %> bash -c '<%= ros %> && sleep 8 && ros2 run tf2_ros tf2_echo odin_gt odin1_base_link --ros-args -p use_sim_time:=true; exec bash'
+<% if teleop %>
+  # Drive it by hand: IJKL onto /cmd_joints, with perception and planning still running alongside.
+  # Needs a real terminal, so it gets its own window -- select it and hold a key.
+  - teleop:
+      panes:
+        - <%= exec_sh %> bash -c '<%= sim_env %> && python3 -m examples.helhest_junior.odin_sim.teleop; exec bash'
+<% end %>
   # Trajectory CSV + plot on Ctrl-C, same tool the bag demos use. Follows the ESTIMATE; point it at
   # world_gt/base_gt instead to log ground truth.
   - traj:
