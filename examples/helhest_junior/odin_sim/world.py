@@ -1,0 +1,89 @@
+"""Terrain for the Odin sim: a helhest_stack world heightmap as a Newton collision mesh.
+
+The scenes come from helhest_stack (`helhest.worlds`) rather than being reinvented here, so a
+run in this simulator is directly comparable to the stack's own eval numbers on the same world.
+That package is import-light by design (numpy only, no Warp), so pulling it in costs nothing.
+
+Its `Heightmap` convention is NOT the one in experiments/5_terrain_traversal/terrain.py: H is
+[ny, nx] with values at CELL CENTRES over a min-corner origin (x0, y0), where terrain.py assumes
+[nx, ny] at grid NODES over a centred extent. The difference is a transpose plus half a cell, and
+it matters -- the planner rasterises its cost map from these same samples, so a sloppy conversion
+would leave the sim's terrain and the planner's map describing different geometry.
+"""
+
+from __future__ import annotations
+
+import sys
+
+import newton
+import numpy as np
+
+# helhest_stack is a sibling checkout, not a dependency of ostrich. Import it lazily with a
+# pointed error rather than letting a bare ModuleNotFoundError surface three frames deep.
+try:
+    from helhest import worlds as stack_worlds
+    from helhest.heightmap import Heightmap
+except ModuleNotFoundError as exc:  # pragma: no cover - environment wiring
+    print(
+        f"ERROR: cannot import helhest ({exc}). The Odin sim reuses helhest_stack's worlds;\n"
+        "put its src on PYTHONPATH (odin_sim/odin_env.sh does this).",
+        file=sys.stderr,
+    )
+    raise
+
+WORLD_NAMES = tuple(stack_worlds.WORLDS)
+
+
+def load_world(name: str) -> tuple[Heightmap, tuple[float, float, float], tuple[float, float]]:
+    """`(heightmap, start (x, y, yaw), goal (x, y))` for one of helhest_stack's worlds."""
+    if name not in stack_worlds.WORLDS:
+        raise ValueError(f"unknown world {name!r}; have {', '.join(WORLD_NAMES)}")
+    builder, start, goal = stack_worlds.WORLDS[name]
+    return builder(), start, goal
+
+
+def heightmap_to_mesh(hm: Heightmap) -> newton.Mesh:
+    """Triangulate a Heightmap into a Newton collision mesh, vertices ON the cell centres.
+
+    The mesh therefore interpolates exactly the samples `Heightmap.sample` reads, and stops half
+    a cell short of the heightmap's nominal border -- honest, since there is no data out there.
+    Winding is CCW seen from +z, so face normals point up.
+    """
+    ny, nx = hm.H.shape
+    xs = hm.x0 + (np.arange(nx) + 0.5) * hm.cell
+    ys = hm.y0 + (np.arange(ny) + 0.5) * hm.cell
+    XX, YY = np.meshgrid(xs, ys)  # [ny, nx], matching H
+
+    vertices = np.column_stack([XX.ravel(), YY.ravel(), hm.H.ravel()]).astype(np.float32)
+
+    # Two triangles per cell-centre quad. v(i, j) = i * nx + j.
+    ii, jj = np.meshgrid(np.arange(ny - 1), np.arange(nx - 1), indexing="ij")
+    ii, jj = ii.ravel(), jj.ravel()
+    v00 = ii * nx + jj
+    v01 = ii * nx + (jj + 1)
+    v10 = (ii + 1) * nx + jj
+    v11 = (ii + 1) * nx + (jj + 1)
+    faces = np.column_stack([v00, v01, v11, v00, v11, v10]).reshape(-1, 3).astype(np.int32)
+
+    return newton.Mesh(vertices, faces.flatten())
+
+
+def add_terrain(builder: newton.ModelBuilder, hm: Heightmap, mu: float) -> None:
+    """Add the heightmap as a static (density 0) collision mesh.
+
+    Contact stiffnesses follow experiments/5_terrain_traversal, which is the tuned mesh-terrain
+    configuration in this repo. `mu` combines with the wheels' own friction, so it is not on its
+    own the effective wheel-ground coefficient.
+    """
+    builder.add_shape_mesh(
+        body=-1,
+        mesh=heightmap_to_mesh(hm),
+        cfg=newton.ModelBuilder.ShapeConfig(
+            density=0.0,
+            has_shape_collision=True,
+            mu=mu,
+            ke=150.0,
+            kd=150.0,
+            kf=500.0,
+        ),
+    )

@@ -1,0 +1,107 @@
+# Odin sim — a virtual robot for the `helhest_stack` Odin pipeline
+
+Stands in for the real Odin-1 driver so the whole perception → localization → planning → control
+loop in [`helhest_stack`](../../../../helhest_stack) can be closed against ostrich's rigid-body
+dynamics instead of hardware.
+
+The point is **model mismatch**. `helhest_stack`'s own `WarpDriver` "reality" is the same kinematic
+tripod its MPPI planner rolls out, so it can never produce slip the planner did not predict, tip
+the robot, or high-centre it. Here, reality is a full contact simulation with three driven wheels
+on a mesh terrain, and the planner still assumes a no-slip ICR model. That gap is the thing worth
+testing.
+
+The sensor is the *measured* Odin-1 ray table — 256×192 per-pixel directions recovered from the
+real robot's `bags/in_speed_odin0`, including the device's permanently dead edge pixels — not a
+datasheet cone.
+
+## Running it
+
+Everything runs inside the helhest Apptainer (ROS 2 Jazzy, Python 3.12, CUDA via `--nv`). The
+container supplies ROS; `odin_env.sh` injects ostrich, newton and helhest_stack via `PYTHONPATH`.
+Do **not** activate the ostrich venv inside the container — its python is a host symlink that
+cannot see `rclpy`.
+
+```bash
+EXEC=~/projects/helhest-singularity/exec.sh
+WT=~/projects/ostrich-odinsim
+
+# 1. the simulator
+$EXEC bash -c "source $WT/odin_env.sh && python3 -m examples.helhest_junior.odin_sim.node \
+    --ros-args -p world:=pillars -p odom_drift:=1.0"
+
+# 2. the pipeline under test — note use_sim_time
+$EXEC bash -c 'source ~/projects/helhest_stack/ros/dev-shell.sh && \
+    python3 -m helhest_stack_ros.elevation_node --ros-args \
+    --params-file ~/projects/helhest_stack/ros/odin/odin_elevation.params.yaml \
+    -p use_sim_time:=true'
+```
+
+Then send a goal (RViz "2D Nav Goal" on `/goal_pose`), and the planner drives the virtual robot.
+
+## Interface
+
+Exactly what `ros/odin/odin_driver.launch.py` provides and `odin_elevation.params.yaml` consumes:
+
+| Direction | Topic | Type | Notes |
+|---|---|---|---|
+| pub | `/odin1/cloud_raw` | `PointCloud2` | frame `odin1_base_link`; sensor TF is identity, so points are emitted directly in it |
+| pub | `/odin1/odometry` | `Odometry` | `odom_odin` → `odin1_base_link`. **Drifted** — this is the localization |
+| pub | `/odin1/imu` | `Imu` | frame `imu_link` |
+| pub | `/joint_states` | `JointState` | measured wheel velocities |
+| pub | `/clock` | `Clock` | sim time |
+| pub | `/tf_static` | | `odin1_base_link` → `imu_link`, identity |
+| sub | `/cmd_joints` | `JointState` | wheel velocity command |
+
+`elevation_node` owns `map → odom_odin → odin1_base_link` itself (`publish_map_tf`,
+`publish_odom_tf`), so the sim publishes no other TF.
+
+**Wheel convention.** `/cmd_joints` and `/joint_states` are matched **by name**
+(`left_wheel_j`, `rear_wheel_j`, `right_wheel_j`) and are **all-positive-forward**, per
+`helhest_stack/src/helhest/control/command.py`. The Junior model's three revolute joints all share
+the +Y axis, so the command passes straight through with no sign flips. The `[-, -, +]` convention
+in the recorded bags is the LLC's `/joint_setpoints` *echo* and does not apply here.
+
+**Time.** The sim node runs on system time and *stamps* with sim time, publishing `/clock`.
+Every other node needs `use_sim_time:=true`; this one must not have it. That is what keeps a
+slower-than-wallclock sim correct rather than broken — the stack sees one consistent slow clock.
+
+## Knobs
+
+| Param | Default | Meaning |
+|---|---|---|
+| `world` | `pillars` | one of helhest_stack's `WORLDS`: gap, slalom, pillars, pocket, ridge, bumpy |
+| `odom_drift` | `1.0` | **the localization-quality dial.** 0 = perfect, 1 ≈ plausible SLAM drift, 3+ = punishing |
+| `dt` | `0.005` | physics timestep |
+| `tick_rate` | `100.0` | publish/step rate for imu, odom, joint_states |
+| `cloud_rate` | `14.5` | the real Odin's measured sweep rate |
+| `real_time_factor` | `1.0` | wall-clock pacing target; the sim slips (and says so) if it cannot keep up |
+| `terrain_mu` | `0.8` | terrain friction, combines with the wheels' own |
+
+`odom_drift` scales a random *walk*, not white noise: each publish corrupts the true incremental
+motion in the body frame and integrates it, so error grows with distance driven and with turning,
+the way real SLAM drift does. See `odom.py`.
+
+## Self-tests
+
+```bash
+# dynamics: settles on the terrain, all-positive drives +x, differential yaws the right way
+python3 -m examples.helhest_junior.odin_sim.sim --world pillars
+
+# where a step goes / achievable real-time factor
+python3 -m examples.helhest_junior.odin_sim.bench --dt 0.01 0.02 0.03 --graph
+```
+
+## Known gaps
+
+- **`ODIN_MOUNT_XYZ` is inferred, not measured.** z = 0.10 above the chassis origin comes from
+  `footprint_robot_height: 0.45` and the 0.35 wheel radius, and it checks out (the robot settles
+  with the device at exactly 0.45). x = 0.11 is just the front edge of the chassis box. Verify
+  against the real mount TF before trusting absolute offsets — and note the self-filter box in
+  `odin_elevation.params.yaml` is x ∈ [−0.05, 0.55], which reads oddly for a forward-facing device
+  and may indicate the device frame's axes differ from the chassis'.
+- **The accelerometer carries gravity only.** Nothing on this path integrates acceleration
+  (`plan_mu_adapt` reads gyro z; the gravity anchor is moot with `icp_enable: false`), and
+  differencing this solver's velocity would publish contact-impulse spikes rather than realism.
+- **The cloud has no `offset_time` field.** `deskew_enable: false` on the Odin path, so nothing
+  reads it. Add it if deskew is ever switched on.
+- **The cloud is unorganized** (`height=1`), valid returns only.

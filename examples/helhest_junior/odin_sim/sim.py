@@ -1,0 +1,388 @@
+"""Headless Helhest Junior on a helhest_stack world -- the dynamics half of the Odin sim.
+
+Deliberately knows nothing about ROS: wheel velocities in, robot state out, one physics step per
+`step()`. The ROS node drives it from a timer; the self-test drives it from a script.
+
+Frames. The chassis body frame has its origin on the FRONT WHEEL AXIS (x forward, y left, z up),
+so the ground sits `WHEEL_RADIUS` below it. `odin1_base_link` is the Odin device frame, mounted on
+the chassis by `ODIN_MOUNT`; the stack treats the cloud as already expressed in it, so the sensor
+TF is identity and everything this module reports for "odin" is in that frame.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import override
+
+import newton
+import numpy as np
+import warp as wp
+from ostrich import ComplianceConfig
+from ostrich import ContactsConfig
+from ostrich import EngineConfig
+from ostrich import LinearSolverConfig
+from ostrich import LoggingConfig
+from ostrich import NewtonRaphsonConfig
+from ostrich import OstrichEngineConfig
+from ostrich import RenderingConfig
+from ostrich import SimulationConfig
+from ostrich.simulation import BaseSimulator
+
+try:
+    from examples.helhest_junior.common import create_helhest_junior_model
+    from examples.helhest_junior.common import HelhestJuniorConfig
+    from examples.helhest_junior.odin_sim import world as world_mod
+except ImportError:  # running from inside the package directory
+    from common import create_helhest_junior_model
+    from common import HelhestJuniorConfig
+    from odin_sim import world as world_mod
+
+# Wheel joint DOF indices in the Junior model (0-5 are the free base joint).
+DOF_LEFT, DOF_RIGHT, DOF_REAR = 6, 7, 8
+
+# /cmd_joints and /joint_states name these joints; the Junior model already uses the same labels.
+WHEEL_JOINT_NAMES = ("left_wheel_j", "right_wheel_j", "rear_wheel_j")
+
+# Odin device pose in the chassis frame.
+#   z: `footprint_robot_height: 0.45` in odin_elevation.params.yaml puts odin1_base_link 0.45 m
+#      above the floor, and the chassis origin sits WHEEL_RADIUS (0.35) up -> 0.10 above it.
+#   x: the front chassis box ends at +0.11, so the device rides on that front edge.
+#   rotation: identity. The measured ray table is expressed in the device frame, and the driver
+#      launch file records that the IMU axes already agree with odin1_base_link (mean accel
+#      [-0.3, 0, +9.81] z-up, turning energy on gyro z).
+# UNVERIFIED against the real mount TF -- see the module README before trusting absolute offsets.
+ODIN_MOUNT_XYZ = (0.11, 0.0, 0.10)
+
+GRAVITY = 9.81
+
+
+@wp.kernel
+def _apply_wheel_velocity_kernel(
+    target_velocities: wp.array(dtype=wp.float32),
+    joint_target_vel: wp.array(dtype=wp.float32),
+    left_idx: int,
+    right_idx: int,
+    rear_idx: int,
+):
+    joint_target_vel[left_idx] = target_velocities[0]
+    joint_target_vel[right_idx] = target_velocities[1]
+    joint_target_vel[rear_idx] = target_velocities[2]
+
+
+@dataclass
+class OdinState:
+    """One sample of everything the ROS node publishes, all in SI units.
+
+    `odin_*` are the Odin device frame: position/orientation in world, twist expressed IN the
+    device frame (which is what nav_msgs/Odometry wants for child_frame_id = odin1_base_link).
+    """
+
+    sim_time: float
+    odin_pos: np.ndarray  # (3,) world
+    odin_quat: np.ndarray  # (4,) xyzw, world
+    odin_lin_vel: np.ndarray  # (3,) in device frame
+    odin_ang_vel: np.ndarray  # (3,) in device frame == gyro
+    gravity_body: np.ndarray  # (3,) specific force from gravity, device frame == accelerometer
+    wheel_pos: np.ndarray  # (3,) rad, [left, right, rear]
+    wheel_vel: np.ndarray  # (3,) rad/s, [left, right, rear]
+
+
+class OdinSim(BaseSimulator):
+    """Helhest Junior on a heightmap world, stepped one dt at a time."""
+
+    def __init__(
+        self,
+        simulation_config: SimulationConfig,
+        rendering_config: RenderingConfig,
+        engine_config: EngineConfig,
+        logging_config: LoggingConfig,
+        *,
+        world: str = "pillars",
+        terrain_mu: float = 0.8,
+        friction_left_right: float = 0.8,
+        friction_rear: float = 0.8,
+        k_p: float = 250.0,
+    ):
+        # build_model() runs inside BaseSimulator.__init__, so the scene parameters have to be in
+        # place before we call up.
+        self.world_name = world
+        self.terrain_mu = terrain_mu
+        self.friction_left_right = friction_left_right
+        self.friction_rear = friction_rear
+        self.k_p = k_p
+        self.heightmap = None
+        self.start = (0.0, 0.0, 0.0)
+        self.goal = (0.0, 0.0)
+
+        super().__init__(simulation_config, rendering_config, engine_config, logging_config)
+
+        dev = self.model.device
+        self._wheel_cmd = wp.zeros(3, dtype=wp.float32, device=dev)
+        self._target_buffer = wp.zeros_like(self.model.joint_target_vel)
+        self._body_com = self.model.body_com.numpy()[0]
+        self._mount = np.asarray(ODIN_MOUNT_XYZ, dtype=np.float64)
+        self._graph = None
+        self._graph_steps = 0
+        self._steps = 0
+
+    @override
+    def build_model(self) -> newton.Model:
+        self.builder.rigid_gap = 0.2
+
+        self.heightmap, self.start, self.goal = world_mod.load_world(self.world_name)
+        sx, sy, syaw = self.start
+        # Drop the wheels onto the terrain with a small clearance; the first steps settle the rest.
+        spawn_z = float(self.heightmap.sample(sx, sy)) + HelhestJuniorConfig.WHEEL_RADIUS + 0.02
+
+        create_helhest_junior_model(
+            self.builder,
+            xform=wp.transform(
+                wp.vec3(sx, sy, spawn_z),
+                wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), syaw),
+            ),
+            control_mode="velocity",
+            k_p=self.k_p,
+            k_d=0.0,
+            friction_left_right=self.friction_left_right,
+            friction_rear=self.friction_rear,
+        )
+        world_mod.add_terrain(self.builder, self.heightmap, self.terrain_mu)
+
+        return self.builder.finalize_replicated(num_worlds=1)
+
+    @override
+    def init_state_fn(
+        self,
+        current_state: newton.State,
+        next_state: newton.State,
+        contacts: newton.Contacts,
+        dt: float,
+    ):
+        # Matches examples/helhest_junior/control.py -- the tuned warm start for this robot.
+        self.solver.integrate_bodies(self.model, current_state, next_state, dt)
+
+    @override
+    def control_policy(self, current_state: newton.State):
+        wp.launch(
+            kernel=_apply_wheel_velocity_kernel,
+            dim=1,
+            inputs=[self._wheel_cmd, self._target_buffer, DOF_LEFT, DOF_RIGHT, DOF_REAR],
+            device=self.model.device,
+        )
+        wp.copy(self.control.joint_target_vel, self._target_buffer)
+
+    def set_wheel_command(self, cmd: np.ndarray) -> None:
+        """Set target wheel velocities [left, right, rear] in rad/s, all-positive = forward."""
+        wp.copy(
+            self._wheel_cmd,
+            wp.array(np.asarray(cmd, np.float32).reshape(3), dtype=wp.float32, device=self.model.device),
+        )
+
+    @property
+    def sim_time(self) -> float:
+        """Seconds of physics actually executed.
+
+        Tracked here rather than read off `self.clock` because a CUDA-graph CAPTURE runs the
+        step's Python (advancing that clock) without executing any of its GPU work -- so the
+        clock over-counts by exactly one tick per capture. This counter only moves in the public
+        step methods, which know what really ran.
+        """
+        return self._steps * self.clock.dt
+
+    def step(self) -> None:
+        self._single_physics_step(self._steps)
+        self._steps += 1
+
+    def step_many(self, n: int) -> None:
+        """Advance `n` physics steps, replaying a captured CUDA graph when one is available.
+
+        This solver is launch-overhead bound at Helhest's scale -- a handful of bodies spread over
+        16 Newton x 26 PCR iterations of small kernels -- so capturing a whole tick is the single
+        biggest real-time win available. The wheel command survives a replay because it lives in a
+        device array the kernel re-reads each launch; only HOST-side work inside the step is
+        frozen, which is what `sim_time` above accounts for.
+        """
+        if not self.use_cuda_graph:
+            for _ in range(n):
+                self.step()
+            return
+
+        if self._graph is None or self._graph_steps != n:
+            for _ in range(n):  # warm up, so every kernel is loaded before the capture
+                self.step()
+            with wp.ScopedCapture() as capture:
+                for i in range(n):
+                    self._single_physics_step(i)
+            self._graph = capture.graph
+            self._graph_steps = n
+            return  # capture executed nothing; the warm-up above is this call's n steps
+
+        wp.capture_launch(self._graph)
+        self._steps += n
+
+    def read_state(self) -> OdinState:
+        """Snapshot the chassis + wheels, resolved into the Odin device frame."""
+        body_q = self.current_state.body_q.numpy()[0]
+        body_qd = self.current_state.body_qd.numpy()[0]
+        joint_q = self.current_state.joint_q.numpy()
+        joint_qd = self.current_state.joint_qd.numpy()
+
+        pos_w = body_q[:3].astype(np.float64)
+        quat_w = body_q[3:7].astype(np.float64)  # xyzw
+        rot = _quat_to_mat(quat_w)
+
+        # body_qd is [linear at the CoM, angular], both in world (newton State docs).
+        v_com_w = body_qd[:3].astype(np.float64)
+        omega_w = body_qd[3:6].astype(np.float64)
+        # CoM -> body origin, mirroring newton's own articulation.py:32.
+        v_origin_w = v_com_w - np.cross(omega_w, rot @ self._body_com)
+        # Body origin -> Odin mount.
+        v_odin_w = v_origin_w + np.cross(omega_w, rot @ self._mount)
+
+        # The mount carries no rotation, so the device frame's axes are the chassis'.
+        odin_pos = pos_w + rot @ self._mount
+        lin_body = rot.T @ v_odin_w
+        ang_body = rot.T @ omega_w
+        gravity_body = rot.T @ np.array([0.0, 0.0, GRAVITY])
+
+        wheels = [DOF_LEFT, DOF_RIGHT, DOF_REAR]
+        return OdinState(
+            sim_time=self.sim_time,
+            odin_pos=odin_pos,
+            odin_quat=quat_w,
+            odin_lin_vel=lin_body,
+            odin_ang_vel=ang_body,
+            gravity_body=gravity_body,
+            wheel_pos=joint_q[wheels].astype(np.float64),
+            wheel_vel=joint_qd[wheels].astype(np.float64),
+        )
+
+
+def _quat_to_mat(q: np.ndarray) -> np.ndarray:
+    """xyzw quaternion -> 3x3 rotation matrix."""
+    x, y, z, w = q
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def default_engine_config() -> OstrichEngineConfig:
+    """The engine settings the Helhest demos run with.
+
+    Mirrors examples/conf/engine/ostrich.yaml, which stays the source of truth -- reproduced here
+    rather than loaded through Hydra because Hydra's CLI would fight rclpy's `--ros-args`. The
+    dataclass defaults are NOT equivalent (contact compliance 1e-4 vs 1e-10, 128 vs 256 contacts,
+    a looser NR tolerance), so constructing a bare OstrichEngineConfig would quietly simulate a
+    softer, coarser robot than every other example in this repo.
+    """
+    return OstrichEngineConfig(
+        nr=NewtonRaphsonConfig(max_iters=16, backtrack_min_iter=4, atol=1e-5),
+        linear=LinearSolverConfig(max_iters=26, tol=1e-3, atol=1e-3, regularization=1e-6),
+        compliance=ComplianceConfig(joint=6e-10, contact=1e-10, friction=1e-8),
+        contacts=ContactsConfig(
+            max_per_world=256,
+            reduction={"policy": "cluster", "max_per_pair": 8},
+        ),
+    )
+
+
+def build_sim(
+    *,
+    world: str = "pillars",
+    dt: float = 0.02,
+    duration_seconds: float = 3600.0,
+    terrain_mu: float = 0.8,
+    use_cuda_graph: bool = True,
+    engine_config: EngineConfig | None = None,
+) -> OdinSim:
+    """An OdinSim with configs suitable for open-ended real-time running.
+
+    `duration_seconds` only sizes the engine's log preallocation -- the node steps for as long as
+    it likes.
+    """
+    return OdinSim(
+        SimulationConfig(
+            duration_seconds=duration_seconds,
+            target_timestep_seconds=dt,
+            num_worlds=1,
+            use_cuda_graph=use_cuda_graph,
+        ),
+        RenderingConfig(vis_type="null"),
+        engine_config or default_engine_config(),
+        LoggingConfig(),
+        world=world,
+        terrain_mu=terrain_mu,
+    )
+
+
+def _selftest(world: str, dt: float, seconds: float) -> None:
+    """Drive straight, then differentially, and assert the robot does what was commanded."""
+    import time
+
+    sim = build_sim(world=world, dt=dt)
+    hm = sim.heightmap
+    print(
+        f"world={world} grid={hm.H.shape} cell={hm.cell} "
+        f"x0={hm.x0:.2f} y0={hm.y0:.2f} start={sim.start} goal={sim.goal}"
+    )
+
+    chunk = 5  # graph-captured tick; a graph the length of the whole leg would be absurd
+
+    def drive(cmd, duration, label):
+        sim.set_wheel_command(np.array(cmd, np.float32))
+        n = max(1, int(duration / dt) // chunk) * chunk
+        t0 = time.perf_counter()
+        for _ in range(n // chunk):
+            sim.step_many(chunk)
+        wp.synchronize()
+        wall = time.perf_counter() - t0
+        s = sim.read_state()
+        yaw = np.arctan2(
+            2 * (s.odin_quat[3] * s.odin_quat[2] + s.odin_quat[0] * s.odin_quat[1]),
+            1 - 2 * (s.odin_quat[1] ** 2 + s.odin_quat[2] ** 2),
+        )
+        print(
+            f"{label:9s} cmd={cmd} pos=({s.odin_pos[0]:+6.2f},{s.odin_pos[1]:+6.2f},"
+            f"{s.odin_pos[2]:+5.2f}) yaw={np.degrees(yaw):+7.1f}deg "
+            f"v={s.odin_lin_vel[0]:+5.2f} gyro_z={s.odin_ang_vel[2]:+5.2f} "
+            f"| {n} steps in {wall:.2f}s = {n * dt / wall:.2f}x realtime"
+        )
+        return s, yaw
+
+    settle, _ = drive([0.0, 0.0, 0.0], 0.5, "settle")
+    z_settled = settle.odin_pos[2]
+    ground = float(hm.sample(sim.start[0], sim.start[1]))
+    assert abs(z_settled - ground - ODIN_MOUNT_XYZ[2] - HelhestJuniorConfig.WHEEL_RADIUS) < 0.15, (
+        f"robot did not settle onto the terrain: odin z={z_settled:.3f}, ground={ground:.3f}"
+    )
+
+    x0 = settle.odin_pos[0]
+    fwd, yaw_fwd = drive([5.0, 5.0, 5.0], seconds, "forward")
+    assert fwd.odin_pos[0] - x0 > 0.5, (
+        f"all-positive /cmd_joints must drive FORWARD (+x); moved {fwd.odin_pos[0] - x0:+.3f} m"
+    )
+    assert abs(np.degrees(yaw_fwd)) < 25.0, f"straight command veered {np.degrees(yaw_fwd):+.1f} deg"
+
+    turn, yaw_turn = drive([5.0, 1.0, 3.0], seconds, "turn")
+    d_yaw = np.degrees(yaw_turn - yaw_fwd)
+    assert d_yaw < -5.0, f"left>right must yaw clockwise (negative); got {d_yaw:+.1f} deg"
+    print(f"sim selftest OK (turn yaw {d_yaw:+.1f} deg)")
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--world", default="pillars", choices=world_mod.WORLD_NAMES)
+    parser.add_argument("--dt", type=float, default=0.02)
+    parser.add_argument("--seconds", type=float, default=2.0)
+    args = parser.parse_args()
+    _selftest(args.world, args.dt, args.seconds)
+
+
+if __name__ == "__main__":
+    main()
