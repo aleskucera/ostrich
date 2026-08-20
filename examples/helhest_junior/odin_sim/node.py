@@ -119,8 +119,8 @@ class OdinSimNode(Node):
     def _declare_params(self) -> dict:
         d = self.declare_parameter
         d("world", "pillars")
-        d("dt", 0.05)  # ~3x realtime on an RTX A500 with graph capture; see bench.py
-        d("tick_rate", 20.0)
+        d("dt", 0.02)  # ~1.3x realtime; 0.05 rolls visibly (see contact_probe.py)
+        d("tick_rate", 50.0)
         d("cloud_rate", 14.5)  # the real Odin's measured sweep rate
         d("real_time_factor", 1.0)
         d("odom_drift", 1.0)

@@ -136,8 +136,8 @@ slower-than-wallclock sim correct rather than broken — the stack sees one cons
 |---|---|---|
 | `world` | `pillars` | one of helhest_stack's `WORLDS`: gap, slalom, pillars, pocket, ridge, bumpy |
 | `odom_drift` | `1.0` | **the localization-quality dial.** 0 = perfect, 1 ≈ plausible SLAM drift, 3+ = punishing |
-| `dt` | `0.05` | physics timestep |
-| `tick_rate` | `20.0` | publish/step rate for imu, odom, joint_states |
+| `dt` | `0.02` | physics timestep — see "Why dt = 0.02" below |
+| `tick_rate` | `50.0` | publish/step rate for imu, odom, joint_states |
 | `cloud_rate` | `14.5` | the real Odin's measured sweep rate |
 | `real_time_factor` | `1.0` | wall-clock pacing target; the sim slips (and says so) if it cannot keep up |
 | `terrain_mu` | `0.8` | terrain friction, combines with the wheels' own |
@@ -194,13 +194,53 @@ Measured on an RTX A500 laptop GPU (4 GiB) — i.e. the floor, not the ceiling:
 |---|---|---|
 | no graph, dt=0.005 | 70 ms | 0.07× |
 | no graph, dt=0.03 | 134 ms | 0.22× |
-| graph, dt=0.02 | 15.5 ms | 1.29× |
-| **graph, dt=0.05** | **15.5 ms** | **~3.2×** |
+| **graph, dt=0.02** | **15.5 ms** | **1.29×** (the default) |
+| graph, dt=0.05 | 15.5 ms | ~3.2× |
 
 The solver is *launch-overhead* bound at Helhest's scale — 4 bodies through 16 Newton × 26 PCR
 iterations of tiny kernels — which is why step time is flat in dt and why capturing a whole tick
 into a CUDA graph is worth 12×. Collision against the 100k-triangle terrain mesh is only 1.3 ms;
 the terrain is not the cost.
+
+### Why dt = 0.02, and why it is not the compliance
+
+Driving over a *perfectly flat* surface, any vertical motion is an artefact. Measured by
+`contact_probe.py`:
+
+| | z peak-to-peak | pitch p-p |
+|---|---|---|
+| analytic plane, dt=0.05 | **0.00 mm** | 0.000° |
+| mesh, dt=0.05 | 18.5 mm | 2.14° |
+| mesh, dt=0.02 | 1.9 mm | 0.27° |
+| mesh, dt=0.005 | 0.15 mm | 0.02° |
+| native HFIELD | tracks the mesh at every dt | |
+
+**It is not compliance.** Two independent checks: parked on the mesh at dt=0.05 the robot is
+*exactly* still (0.00 mm) — a compliant contact loaded by gravity would ring whether or not it was
+moving; and sweeping `compliance.contact` over eight orders of magnitude (1e-12 … 1e-4) changes
+nothing but the scatter. Restitution is off (`enable_restitution: False`), and the shapes' ke/kd/kf
+are not read by this engine at all.
+
+**It is frozen contact geometry within a step.** The contact Jacobian is built at the *previous*
+pose while penetration is measured at the current one, so for one step the wheel rolls on a frozen
+facet of chord `v·dt` and the pinned contact lifts it by the sagitta **(v·dt)² / 2R**:
+
+| | predicted | measured |
+|---|---|---|
+| dt=0.05, v=1.75 | 10.9 mm | 18.5 mm |
+| dt=0.02, v=1.75 | 1.75 mm | 1.94 mm |
+| dt=0.005, v=1.75 | 0.11 mm | 0.15 mm |
+| dt=0.05, v=0.88 | 2.73 mm | 2.86 mm |
+| dt=0.05, v=0.44 | 0.68 mm | 0.84 mm |
+
+So it scales as **dt² and v²**, both confirmed over ~3 decades. The dt=0.05/v=1.75 corner
+overshoots ~2× because there the wheel also skips 1.46 cells per step, adding cell-crossing churn
+on top of the sagitta. An analytic plane is exempt because a cylinder rolling on a plane has
+translationally invariant contact geometry — freezing it for a step costs nothing.
+
+Practical consequences: **halving the speed helps as much as halving dt**, so a slower
+`plan_wmax` reduces jitter too; and a native heightfield collider would not fix this, because the
+cause is temporal, not spatial.
 
 ### Contact stability
 

@@ -368,7 +368,7 @@ def default_engine_config() -> OstrichEngineConfig:
 def build_sim(
     *,
     world: str = "pillars",
-    dt: float = 0.05,
+    dt: float = 0.02,
     duration_seconds: float = 3600.0,
     terrain_mu: float = 0.8,
     rigid_gap: float = 0.01,
@@ -455,7 +455,7 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--world", default="pillars", choices=world_mod.WORLD_NAMES)
-    parser.add_argument("--dt", type=float, default=0.05)
+    parser.add_argument("--dt", type=float, default=0.02)
     parser.add_argument("--seconds", type=float, default=2.0)
     args = parser.parse_args()
     _selftest(args.world, args.dt, args.seconds)

@@ -71,9 +71,14 @@ def heightmap_to_mesh(hm: Heightmap) -> newton.Mesh:
 def add_terrain(builder: newton.ModelBuilder, hm: Heightmap, mu: float) -> None:
     """Add the heightmap as a static (density 0) collision mesh.
 
-    Contact stiffnesses follow experiments/5_terrain_traversal, which is the tuned mesh-terrain
-    configuration in this repo. `mu` combines with the wheels' own friction, so it is not on its
-    own the effective wheel-ground coefficient.
+    `mu` combines with the wheels' own friction, so it is not on its own the effective wheel-ground
+    coefficient.
+
+    ke/kd/kf are carried over from experiments/5_terrain_traversal but are INERT here: the Ostrich
+    engine never reads shape material stiffness, it regularises contact with
+    `EngineConfig.compliance.contact` instead (see constraints/contact_constraint.py, where the
+    diagonal is `(dphi_dlambda_n + compliance) / dt^2`). They are kept only so the model behaves
+    the same if it is ever handed to one of newton's own solvers. Tuning them here does nothing.
     """
     builder.add_shape_mesh(
         body=-1,

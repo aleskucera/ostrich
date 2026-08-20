@@ -15,6 +15,7 @@ represented, not of the ground itself.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from typing import override
 
 import newton
@@ -100,13 +101,24 @@ class _FlatHeightmap:
         return 0.0
 
 
-def probe(surface: str, dt: float, cell: float, gap: float, seconds: float, speed: float) -> dict:
+def probe(
+    surface: str,
+    dt: float,
+    cell: float,
+    gap: float,
+    seconds: float,
+    speed: float,
+    compliance: float | None = None,
+) -> dict:
+    engine = default_engine_config()
+    if compliance is not None:
+        engine = replace(engine, compliance=replace(engine.compliance, contact=compliance))
     sim = FlatProbe(
         SimulationConfig(
             duration_seconds=600.0, target_timestep_seconds=dt, num_worlds=1, use_cuda_graph=True
         ),
         RenderingConfig(vis_type="null"),
-        default_engine_config(),
+        engine,
         LoggingConfig(),
         surface=surface,
         cell=cell,
@@ -154,30 +166,39 @@ def main() -> None:
     p.add_argument("--gap", type=float, default=0.01)
     p.add_argument("--seconds", type=float, default=8.0)
     p.add_argument("--speed", type=float, default=5.0)
+    p.add_argument(
+        "--compliance",
+        type=float,
+        nargs="+",
+        default=[None],
+        help="contact compliance override(s); default keeps the engine config's 1e-10",
+    )
     a = p.parse_args()
 
     wheel_speed = a.speed * HelhestJuniorConfig.WHEEL_RADIUS  # rad/s -> m/s
     print(
         f"flat ground, gap={a.gap} wheel={a.speed} rad/s ({wheel_speed:.2f} m/s)\n"
-        f"{'surface':8s} {'dt':>6s} {'cell':>6s} {'adv/cell':>9s} {'z std':>9s} {'z p-p':>9s} "
-        f"{'|vz|max':>8s} {'pitch p-p':>10s}"
+        f"{'surface':8s} {'dt':>6s} {'cell':>6s} {'compliance':>11s} {'adv/cell':>9s} "
+        f"{'z std':>9s} {'z p-p':>9s} {'|vz|max':>8s} {'pitch p-p':>10s}"
     )
     for s in a.surfaces:
         for dt in a.dt:
             for cell in a.cell:
-                try:
-                    r = probe(s, dt, cell, a.gap, a.seconds, a.speed)
-                except Exception as e:
-                    print(f"{s:8s} {dt:6.3f} {cell:6.3f} FAILED {type(e).__name__}: {e}")
-                    continue
-                # How far the contact point travels per step, in cells: >1 means the wheel skips
-                # a whole triangle between steps, so the contact set cannot evolve continuously.
-                adv = wheel_speed * dt / cell
-                print(
-                    f"{r['surface']:8s} {dt:6.3f} {cell:6.3f} {adv:9.2f} "
-                    f"{r['z_std_mm']:7.2f}mm {r['z_ptp_mm']:7.2f}mm "
-                    f"{r['vz_max']:8.3f} {r['pitch_ptp_deg']:9.3f}d"
-                )
+                for comp in a.compliance:
+                    try:
+                        r = probe(s, dt, cell, a.gap, a.seconds, a.speed, comp)
+                    except Exception as e:
+                        print(f"{s:8s} {dt:6.3f} {cell:6.3f} FAILED {type(e).__name__}: {e}")
+                        continue
+                    # How far the contact point travels per step, in cells: >1 means the wheel
+                    # skips a whole triangle between steps.
+                    adv = wheel_speed * dt / cell
+                    label = "default" if comp is None else f"{comp:.0e}"
+                    print(
+                        f"{r['surface']:8s} {dt:6.3f} {cell:6.3f} {label:>11s} {adv:9.2f} "
+                        f"{r['z_std_mm']:7.2f}mm {r['z_ptp_mm']:7.2f}mm "
+                        f"{r['vz_max']:8.3f} {r['pitch_ptp_deg']:9.3f}d"
+                    )
 
 
 if __name__ == "__main__":
