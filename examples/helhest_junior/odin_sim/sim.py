@@ -108,12 +108,41 @@ class _OdinScene:
         *,
         world: str = "pillars",
         terrain_mu: float = 0.8,
-        friction_left_right: float = 0.8,
-        friction_rear: float = 0.8,
+        # Wheel friction, anisotropic by default. `friction_*` is LATERAL (along
+        # the projected wheel spin axis) and `friction_long_*` is rolling. A
+        # three-wheel skid-steer cannot rotate without sliding its wheels
+        # sideways, so equal lateral and rolling grip makes the drive torque
+        # fight the ground until it breaks loose -- stick-slip, which is what
+        # reads as jitter when turning.
+        #
+        # Measured by turn_probe.py on an analytic ground plane, rms yaw
+        # acceleration over a commanded spin-in-place:
+        #
+        #   isotropic 0.8/0.4   jerk 9.3   rate_std 0.365   drift 0.038
+        #   isotropic 0.25/0.1  jerk 7.7   rate_std 0.422   drift 0.076
+        #   aniso .25/.9        jerk 4.6   rate_std 0.329   drift 0.060
+        #   aniso .5/.9         jerk 3.9   rate_std 0.175   drift 0.019  <- these
+        #
+        # Note lowering lateral mu ISOTROPICALLY is not the fix: it turns better
+        # but rate_std and drift get worse, because the wheels give up rolling
+        # traction too and the robot skates. And 0.5 beats 0.25 laterally, so
+        # lower is not monotonically better.
+        friction_left_right: float = 0.5,
+        friction_rear: float = 0.2,
+        # Longitudinal (rolling) friction. The wheel's mu above is LATERAL --
+        # `mu` acts along the projected spin axis, `mu_perp` perpendicular to it
+        # -- so leaving these None makes the wheels isotropic, which is the worst
+        # case for a skid-steer: rotating in place requires the wheels to slide
+        # sideways, and equal lateral grip makes the drive torque fight the
+        # ground until it breaks loose. That stick-slip is what reads as jitter.
+        friction_long_left_right: float | None = 0.9,
+        friction_long_rear: float | None = 0.6,
         k_p: float = 250.0,
         rigid_gap: float = 0.01,
         terrain_stride: int = 1,
         terrain_kind: str = "mesh",
+        solid_obstacles: bool = True,
+        bounding_walls: bool = True,
     ):
         # build_model() runs inside BaseSimulator.__init__, so the scene parameters have to be in
         # place before we call up.
@@ -121,10 +150,14 @@ class _OdinScene:
         self.terrain_mu = terrain_mu
         self.friction_left_right = friction_left_right
         self.friction_rear = friction_rear
+        self.friction_long_left_right = friction_long_left_right
+        self.friction_long_rear = friction_long_rear
         self.k_p = k_p
         self.rigid_gap = rigid_gap
         self.terrain_stride = terrain_stride
         self.terrain_kind = terrain_kind
+        self.solid_obstacles = solid_obstacles
+        self.bounding_walls = bounding_walls
         self.heightmap = None
         self.start = (0.0, 0.0, 0.0)
         self.goal = (0.0, 0.0)
@@ -195,12 +228,33 @@ class _OdinScene:
             k_d=0.0,
             friction_left_right=self.friction_left_right,
             friction_rear=self.friction_rear,
+            friction_long_left_right=self.friction_long_left_right,
+            friction_long_rear=self.friction_long_rear,
         )
+        # Obstacles go in as solid boxes and are cleared from the terrain, rather
+        # than being extruded out of it. A rasterised wall triangulates into one
+        # 16:1 sliver quad per cell, which gives a wheel few, badly conditioned
+        # contacts; a box face gives a dense analytic manifold. It also takes
+        # those walls out of the ray-cast BVH. `solid_obstacles=False` restores
+        # the old all-in-the-heightmap behaviour for comparison.
+        boxes = world_mod.obstacles(self.world_name) if self.solid_obstacles else ()
+        terrain_hm = world_mod.ground_only(self.heightmap, boxes)
+
         if self.terrain_kind == "hfield":
-            world_mod.add_terrain_heightfield(self.builder, self.heightmap, self.terrain_mu)
+            world_mod.add_terrain_heightfield(self.builder, terrain_hm, self.terrain_mu)
         else:
             world_mod.add_terrain(
-                self.builder, self.heightmap, self.terrain_mu, self.terrain_stride
+                self.builder, terrain_hm, self.terrain_mu, self.terrain_stride
+            )
+        world_mod.add_obstacles(self.builder, boxes, self.terrain_mu)
+
+        # Close the arena. Without it the robot leaves the heightfield and keeps
+        # driving on clamped-edge phantom ground with an empty lidar; the planner
+        # routes out there because unobserved cells are traversable to it. These
+        # are sim-only, so the planner must SEE the boundary in its own map.
+        if self.bounding_walls:
+            world_mod.add_obstacles(
+                self.builder, world_mod.perimeter(self.heightmap), self.terrain_mu
             )
 
         return self.builder.finalize_replicated(num_worlds=1)
@@ -323,6 +377,79 @@ class _OdinScene:
         wp.capture_launch(self._graph)
         self._steps += n
 
+    def set_wheel_friction(
+        self,
+        lateral_lr: float | None = None,
+        lateral_rear: float | None = None,
+        longitudinal_lr: float | None = None,
+        longitudinal_rear: float | None = None,
+    ) -> dict:
+        """Retune wheel friction on a running sim, CUDA graphs included.
+
+        Writes IN PLACE into the arrays the friction kernel reads, so a captured
+        graph picks the change up on the next step: it replays the same kernels
+        against the same pointers, and those kernels re-read mu/mu_perp every
+        launch. Reassigning the arrays instead would leave the graph pointing at
+        the old buffers and change nothing, silently.
+
+        The arrays live on OstrichModel, not on newton's Model. OstrichModel
+        broadcasts newton's flat shape arrays into (worlds, shapes) -- and when
+        the scene has global shapes, which it does here (terrain and obstacles
+        are body=-1), that broadcast is a numpy COPY. Writing newton's array
+        would be a no-op.
+
+        `lateral_*` is mu along the projected wheel spin axis, `longitudinal_*`
+        is mu_perp across it; -1 restores the "same as lateral" sentinel.
+        """
+        om = self.solver.ostrich_model
+        mu = om.shape_material_mu.numpy()
+        mu_perp = om.shape_mu_perp.numpy()
+        body = om.shape_body.numpy()
+        axis = om.shape_friction_axis_local.numpy()
+
+        # A wheel body carries two shapes: a visual mesh and the collision
+        # cylinder. Only the cylinder is given a friction axis at build time, and
+        # that same non-zero test is what the friction kernel uses to select the
+        # anisotropic path -- so it identifies the collider exactly, without
+        # reaching into newton's shape flags or mapping its flat indexing onto
+        # OstrichModel's (worlds, shapes) layout.
+        is_collider = (axis * axis).sum(axis=-1) > 1e-12
+
+        bodies = sorted({int(b) for b in body.reshape(-1) if int(b) >= 0})
+        if len(bodies) < 4:
+            raise RuntimeError(f"expected chassis + 3 wheels, found bodies {bodies}")
+        names = {bodies[1]: "left", bodies[2]: "right", bodies[3]: "rear"}
+        values = {
+            bodies[1]: (lateral_lr, longitudinal_lr),
+            bodies[2]: (lateral_lr, longitudinal_lr),
+            bodies[3]: (lateral_rear, longitudinal_rear),
+        }
+
+        for b, (lat, lon) in values.items():
+            sel = (body == b) & is_collider
+            if not sel.any():
+                raise RuntimeError(f"no collision shape found for wheel body {b}")
+            if lat is not None:
+                mu[sel] = lat
+            if lon is not None:
+                mu_perp[sel] = lon
+
+        wp.copy(om.shape_material_mu, wp.array(mu, dtype=wp.float32, ndim=mu.ndim))
+        wp.copy(om.shape_mu_perp, wp.array(mu_perp, dtype=wp.float32, ndim=mu_perp.ndim))
+
+        out = {}
+        for b, name in names.items():
+            sel = (body == b) & is_collider
+            lat = float(mu[sel][0])
+            lon = float(mu_perp[sel][0])
+            out[name] = {
+                "lateral": lat,
+                "longitudinal": lat if lon < 0 else lon,
+                "isotropic": lon < 0,
+                "shapes": int(sel.sum()),
+            }
+        return out
+
     def read_state(self) -> OdinState:
         """Snapshot the chassis + wheels, resolved into the Odin device frame."""
         # Into the persistent host buffers rather than `.numpy()`, which clones a fresh array per
@@ -441,12 +568,47 @@ def default_engine_config() -> OstrichEngineConfig:
     softer, coarser robot than every other example in this repo.
     """
     return OstrichEngineConfig(
-        nr=NewtonRaphsonConfig(max_iters=16, backtrack_min_iter=4, atol=1e-5),
+        # w_relaxation 0.5: under-relax the friction weight w across NR
+        # iterations. The corrected Coulomb cone makes the Picard iteration on w
+        # contract slowly near the boundary; relaxing restores it (spin residual
+        # 0.28 -> 0.11, cone p90 5 -> 1.6, yaw jitter 0.67 -> 0.35 at nr 16).
+        # 1.0 reproduces the unrelaxed behaviour bit-exactly.
+        nr=NewtonRaphsonConfig(max_iters=16, backtrack_min_iter=4, atol=1e-5, w_relaxation=0.5),
         linear=LinearSolverConfig(max_iters=26, tol=1e-3, atol=1e-3, regularization=1e-6),
-        compliance=ComplianceConfig(joint=6e-10, contact=1e-10, friction=1e-8),
+        # contact 1e-6, not 1e-10. The contact diagonal goes as
+        # (dphi_dlambda + compliance) / dt^2, so at 1e-10 the constraint is stiff
+        # enough that the solver chatters -- and the giveaway is that the two
+        # things which normally help make it WORSE: halving dt quadruples the
+        # stiffness, and more Newton iterations just converge harder onto the
+        # chattering solution.
+        #
+        # turn_probe.py, rms yaw acceleration over a commanded spin-in-place on
+        # an analytic ground plane:
+        #
+        #   contact 1e-10   jerk 11.4   rate_std 0.392   drift 0.087
+        #   contact 1e-8    jerk  9.4   rate_std 0.387   drift 0.057
+        #   contact 1e-6    jerk  1.2   rate_std 0.033   drift 0.014
+        #   dt 0.01 @1e-10  jerk 28.5   (smaller dt is worse, as above)
+        #   nr 32 @1e-10    jerk 20.5   (more iterations is worse, as above)
+        #
+        # Softer contact means deeper penetration, so check the other side of the
+        # trade. contact_probe.py, driving straight at 1.75 m/s:
+        #
+        #   plane 1e-10 -> 1e-6   sink   0.00 mm   z p-p 0.00 -> 0.00 mm
+        #   mesh  1e-10 -> 1e-6   sink   0.12 mm   z p-p 2.30 -> 4.31 mm
+        #
+        # 0.12 mm of extra sink on a 350 mm wheel is nothing. The honest cost is
+        # the other column: on the triangulated heightmap the straight-line bounce
+        # roughly doubles, because a softer contact rides further into each
+        # triangle edge. It is still 4 mm, against a 35x improvement in turning,
+        # so the trade is worth taking -- but it is a trade, not a free win.
+        compliance=ComplianceConfig(joint=6e-10, contact=1e-6, friction=1e-8),
         contacts=ContactsConfig(
             max_per_world=256,
-            reduction={"policy": "cluster", "max_per_pair": 8},
+            # fps, not cluster: cluster reshuffles which support points survive
+            # on flat mesh patches, which showed as 4-7 deg of chassis roll and
+            # 73% of steps with an unloaded wheel (vs 0.8 deg / 48% for fps).
+            reduction={"policy": "fps", "max_per_pair": 8},
         ),
     )
 
@@ -460,6 +622,12 @@ def build_sim(
     rigid_gap: float = 0.01,
     terrain_stride: int = 1,
     terrain_kind: str = "mesh",
+    solid_obstacles: bool = True,
+    bounding_walls: bool = True,
+    friction_left_right: float = 0.5,
+    friction_rear: float = 0.2,
+    friction_long_left_right: float | None = 0.9,
+    friction_long_rear: float | None = 0.6,
     use_cuda_graph: bool = True,
     engine_config: EngineConfig | None = None,
     viewer: bool = False,
@@ -488,6 +656,12 @@ def build_sim(
         rigid_gap=rigid_gap,
         terrain_stride=terrain_stride,
         terrain_kind=terrain_kind,
+        solid_obstacles=solid_obstacles,
+        bounding_walls=bounding_walls,
+        friction_left_right=friction_left_right,
+        friction_rear=friction_rear,
+        friction_long_left_right=friction_long_left_right,
+        friction_long_rear=friction_long_rear,
     )
 
 

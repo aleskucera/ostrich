@@ -91,7 +91,28 @@ class OdinSimNode(Node):
             viewer=p["viewer"],
             terrain_stride=p["terrain_stride"],
             terrain_kind=p["terrain_kind"],
+            friction_left_right=p["friction_left_right"],
+            friction_rear=p["friction_rear"],
+            # -1 is the "leave it isotropic" sentinel: rclpy has no null for a
+            # double parameter, and None is what create_helhest_junior_model
+            # reads as "do not set mu_perp".
+            friction_long_left_right=(
+                None if p["friction_long_left_right"] < 0 else p["friction_long_left_right"]
+            ),
+            friction_long_rear=(None if p["friction_long_rear"] < 0 else p["friction_long_rear"]),
         )
+        # Live friction tuning: `ros2 param set /odin_sim friction_left_right 0.25`
+        # retunes the running sim. Safe under CUDA graphs because the friction
+        # kernel reads mu/mu_perp from device arrays every launch and the setter
+        # writes them in place -- see OdinSim.set_wheel_friction.
+        self._friction_params = {
+            "friction_left_right",
+            "friction_rear",
+            "friction_long_left_right",
+            "friction_long_rear",
+        }
+        self.add_on_set_parameters_callback(self._on_friction_param)
+
         self.sensor = OdinSensor(self.sim.model, 0, ODIN_MOUNT_XYZ, seed=p["seed"])
         self.odom = DriftingOdometry(drift=p["odom_drift"], seed=p["seed"])
         self._rng = np.random.default_rng(p["seed"] + 1)
@@ -131,6 +152,38 @@ class OdinSimNode(Node):
         self._next_frame = 0.0
         self._clouds = 0
 
+    def _on_friction_param(self, params):
+        from rcl_interfaces.msg import SetParametersResult
+
+        update = {}
+        for prm in params:
+            if prm.name not in self._friction_params:
+                continue
+            value = float(prm.value)
+            if prm.name == "friction_left_right":
+                update["lateral_lr"] = value
+            elif prm.name == "friction_rear":
+                update["lateral_rear"] = value
+            elif prm.name == "friction_long_left_right":
+                update["longitudinal_lr"] = value
+            elif prm.name == "friction_long_rear":
+                update["longitudinal_rear"] = value
+        if not update:
+            return SetParametersResult(successful=True)
+        try:
+            actual = self.sim.set_wheel_friction(**update)
+        except Exception as exc:
+            return SetParametersResult(successful=False, reason=str(exc))
+        # Log what landed in the arrays, not what was requested -- the two differ
+        # if the wheel-body mapping is wrong, and that would otherwise be silent.
+        summary = "  ".join(
+            f"{w}: lat={v['lateral']:.2f} lon={v['longitudinal']:.2f}"
+            f"{' (iso)' if v['isotropic'] else ''} x{v['shapes']}"
+            for w, v in actual.items()
+        )
+        self.get_logger().info(f"wheel friction now -> {summary}")
+        return SetParametersResult(successful=True)
+
     def _declare_params(self) -> dict:
         d = self.declare_parameter
         d("world", "pillars")
@@ -140,6 +193,13 @@ class OdinSimNode(Node):
         d("real_time_factor", 1.0)
         d("odom_drift", 1.0)
         d("terrain_mu", 0.8)
+        # Wheel friction. `friction_*` is LATERAL, `friction_long_*` is rolling;
+        # -1 leaves a wheel isotropic. A skid-steer wants low lateral / high
+        # longitudinal so it can rotate without stick-slip.
+        d("friction_left_right", 0.5)
+        d("friction_rear", 0.2)
+        d("friction_long_left_right", 0.9)
+        d("friction_long_rear", 0.6)
         d("terrain_stride", 1)  # coarsen the terrain mesh (collision AND ray-cast)
         d("terrain_kind", "mesh")  # "hfield" (native collider) or "mesh"
         d("seed", 0)
@@ -155,6 +215,10 @@ class OdinSimNode(Node):
                 "real_time_factor",
                 "odom_drift",
                 "terrain_mu",
+                "friction_left_right",
+                "friction_rear",
+                "friction_long_left_right",
+                "friction_long_rear",
                 "terrain_stride",
                 "terrain_kind",
                 "seed",

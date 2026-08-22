@@ -171,12 +171,18 @@ def _add_wheel(
         collision_cfg_kwargs["kf"] = kf
 
     shape_custom_attrs = {}
-    if mu_long is not None:
-        # Spin axis is body-local Y (matches the revolute joint axis below and the
-        # cylinder's WHEEL_ROT). mu (lateral) is applied along this projected axis;
-        # mu_long (longitudinal/rolling) is perpendicular to it in the tangent plane.
-        shape_custom_attrs["friction_axis_local"] = wp.vec3(0.0, 1.0, 0.0)
-        shape_custom_attrs["mu_perp"] = mu_long
+    # The axis is set unconditionally, with mu_perp = -1 ("same as mu") standing in
+    # for isotropic. The friction kernel decides isotropic-vs-anisotropic from the
+    # axis being non-zero, and it reads that from a device array every launch -- so
+    # a model built with the axis already set can be retuned at run time, CUDA
+    # graphs included, by writing mu/mu_perp in place. Built with a zero axis it
+    # cannot: no value of mu_perp reaches the anisotropic path.
+    #
+    # Spin axis is body-local Y (matches the revolute joint axis below and the
+    # cylinder's WHEEL_ROT). mu (lateral) applies along this projected axis;
+    # mu_long (longitudinal/rolling) perpendicular to it in the tangent plane.
+    shape_custom_attrs["friction_axis_local"] = wp.vec3(0.0, 1.0, 0.0)
+    shape_custom_attrs["mu_perp"] = -1.0 if mu_long is None else mu_long
     if mu_stiction_scale is not None:
         shape_custom_attrs["mu_stiction_scale"] = mu_stiction_scale
     if v_stribeck is not None:

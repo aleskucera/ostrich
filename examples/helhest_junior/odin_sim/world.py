@@ -24,6 +24,7 @@ import warp as wp
 try:
     from helhest import worlds as stack_worlds
     from helhest.heightmap import Heightmap
+    from helhest.worlds import Box
 except ModuleNotFoundError as exc:  # pragma: no cover - environment wiring
     print(
         f"ERROR: cannot import helhest ({exc}). The Odin sim reuses helhest_stack's worlds;\n"
@@ -69,6 +70,106 @@ def heightmap_to_mesh(hm: Heightmap, stride: int = 1) -> newton.Mesh:
     faces = np.column_stack([v00, v01, v11, v00, v11, v10]).reshape(-1, 3).astype(np.int32)
 
     return newton.Mesh(vertices, faces.flatten())
+
+
+def obstacles(name: str) -> "tuple[Box, ...]":
+    """The world's obstacles as solids, from helhest_stack."""
+    return stack_worlds.OBSTACLES[name]
+
+
+def perimeter(hm: Heightmap, height: float = 1.0, thickness: float = 0.2) -> "tuple[Box, ...]":
+    """Four walls closing the arena at the heightmap's own extent.
+
+    Why the sim needs them: off the heightfield the collider clamps to the edge
+    value but the ray cast does not, so a robot that leaves the terrain keeps
+    driving on phantom ground with an empty lidar -- measured at y = 121 m on a
+    world that ends at y = 5, after which the map starves and localisation
+    dead-reckons. The planner will happily route out there, because unobserved
+    cells are traversable to it (`plan_obstacle_step_m` defaults to 0, and the
+    `measured` mask is read only by that gate), and its chosen path endpoints
+    were seen at y = -7. A wall makes that route infeasible.
+
+    Deliberately NOT added to `helhest.worlds`: keeping them out of the shared
+    builders means the planner has to SEE the boundary through the Odin sweeps
+    like any other obstacle, and the privileged-state baselines
+    (planner_eval.py, helhest_stack's demos/eval.py) stay comparable.
+
+    Placed just OUTSIDE the extent, so the inner face sits exactly on it: ridge
+    spawns at y = -4 on a world ending at y = -5 and the chassis already
+    overhangs to -4.85, which a wall centred on the boundary would intersect.
+    """
+    x0, y0 = hm.x0, hm.y0
+    x1, y1 = x0 + hm.nx * hm.cell, y0 + hm.ny * hm.cell
+    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    hx, hy = 0.5 * (x1 - x0), 0.5 * (y1 - y0)
+    t = 0.5 * thickness
+    return (
+        Box(cx, y0 - t, hx + thickness, t, height),  # south
+        Box(cx, y1 + t, hx + thickness, t, height),  # north
+        Box(x0 - t, cy, t, hy + thickness, height),  # west
+        Box(x1 + t, cy, t, hy + thickness, height),  # east
+    )
+
+
+def ground_only(hm: Heightmap, boxes: "tuple[Box, ...]") -> Heightmap:
+    """`hm` with the obstacle cells flattened back to ground.
+
+    The stack's builders stamp obstacles into the grid with `H[mask] = height`,
+    so the ground beneath a wall is overwritten rather than added to. Clearing
+    the mask to 0.0 therefore recovers the ground exactly for every world here:
+    the five obstacle worlds start from `np.zeros_like(XX)` and only draw walls,
+    and bumpy has no obstacles to clear.
+    """
+    if not boxes:
+        return hm
+    # Stamp onto this heightmap's own cell centres rather than rebuilding the
+    # grid from reconstructed limits, which rounds to a different cell count.
+    ny, nx = hm.H.shape
+    xs = hm.x0 + (np.arange(nx) + 0.5) * hm.cell
+    ys = hm.y0 + (np.arange(ny) + 0.5) * hm.cell
+    mask = stack_worlds.stamp(boxes, *np.meshgrid(xs, ys))
+    H = hm.H.copy()
+    H[mask > 0.0] = 0.0
+    return Heightmap(H, (hm.x0, hm.y0), hm.cell)
+
+
+def add_obstacles(
+    builder: newton.ModelBuilder,
+    boxes: "tuple[Box, ...]",
+    mu: float,
+    visible: bool = True,
+) -> None:
+    """Add each obstacle as a static box rather than extruded heightmap cells.
+
+    Why this exists: `heightmap_to_mesh` puts one vertex per cell centre, so a
+    wall face -- a 0.06 m cell rising 1.0 m -- becomes a single quad with a 16:1
+    aspect ratio. A wheel pressing on a pillar finds a handful of sliver
+    triangles, giving few contact points and poorly conditioned normals, where
+    the same face as a box produces a dense analytic manifold through the
+    primitive narrow phase.
+
+    It also removes those walls from the terrain mesh, which matters beyond
+    contact quality: the Odin ray-cast tests every ray against every shape, and
+    the terrain mesh costs a BVH descent per ray (see `add_terrain_heightfield`).
+    Fewer triangles there is a direct saving.
+    """
+    for box in boxes:
+        builder.add_shape_box(
+            body=-1,
+            xform=wp.transform(
+                wp.vec3(box.cx, box.cy, 0.5 * box.h),
+                wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), box.yaw),
+            ),
+            hx=box.hx,
+            hy=box.hy,
+            hz=0.5 * box.h,
+            cfg=newton.ModelBuilder.ShapeConfig(
+                density=0.0,
+                has_shape_collision=True,
+                mu=mu,
+                is_visible=visible,
+            ),
+        )
 
 
 def add_terrain(
