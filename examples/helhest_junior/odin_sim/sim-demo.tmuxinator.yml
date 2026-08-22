@@ -47,18 +47,44 @@
   zenoh   = (ENV['ZENOH'] || '1') != '0'
   dds     = zenoh ? "export RMW_IMPLEMENTATION=rmw_zenoh_cpp" : "export FASTRTPS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\" && export FASTDDS_DEFAULT_PROFILES_FILE=\"#{stack}/ros/fastdds_shm.xml\""
 
-  # Render GL on the INTEL iGPU, not the NVIDIA dGPU. The crash that plagued the viewer is an
-  # NVIDIA driver fault -- "Xid 13, Graphics Exception: SKEDCHECK22_INVALIDATE_ACTIVE_QMD failed",
-  # the GPU scheduler failing to invalidate an active compute QMD -- raised when CUDA graph
-  # launches and OpenGL contend for the same GPU. It is not an ostrich bug: stock
-  # examples/helhest/lidar_teleop.py reproduces it in ~64 s by itself.
+  # GL VENDOR: the right answer differs per machine, so detect it rather than
+  # hard-coding either one.
   #
-  # This laptop has an Intel Arc iGPU and the NVIDIA is a display-less 3D controller, but
-  # __GLX_VENDOR_LIBRARY_NAME=nvidia in the environment pins GL to the dGPU. Unsetting it moves
-  # rendering to Intel and leaves the dGPU doing compute only. Nothing is lost: ViewerGL's
-  # ENABLE_CUDA_INTEROP is False in this build, so GL never needed to share the CUDA device.
-  # Measured with Fast DDS: 169 segments before the fault pinned to the dGPU, 1505 on the iGPU.
-  igpu    = "unset __GLX_VENDOR_LIBRARY_NAME"
+  # Pinned to NVIDIA (__GLX_VENDOR_LIBRARY_NAME=nvidia), GL and warp's CUDA
+  # graphs contend for one GPU and the driver eventually faults --
+  # "Xid 13, Graphics Exception: SKEDCHECK22_INVALIDATE_ACTIVE_QMD failed",
+  # surfacing as a misleading CUDA error 719. Not an ostrich bug: stock
+  # examples/helhest/lidar_teleop.py reproduces it by itself. On a HYBRID box
+  # (this laptop: Intel Arc iGPU + a display-less NVIDIA) unsetting the pin moves
+  # rendering to Intel and leaves the dGPU to compute. Measured with Fast DDS:
+  # 169 segments before the fault on the dGPU, 1505 on the iGPU.
+  #
+  # But on a box whose ONLY GPUs are NVIDIA (dasenka, 2x RTX 3090) there is no
+  # second vendor to hand rendering to: libglvnd falls back to Mesa, which there
+  # means llvmpipe -- SOFTWARE rendering. Measured: 2.15 it/s unpinned vs
+  # 22.69 it/s pinned, a 10x difference. So there, keep the pin and tell
+  # ostrich's viewer guard to keep it too (OSTRICH_ALLOW_NVIDIA_GLX=1; without
+  # that flag the guard strips the variable unconditionally).
+  #
+  # The test is the same one RenderingConfig.create_viewer uses: does a
+  # non-NVIDIA RENDER NODE exist? Render nodes exist only for GPUs with a 3D
+  # engine, so display-only hardware (a server BMC) is correctly ignored. Do not
+  # test for an installed Mesa vendor file -- Mesa is installed nearly
+  # everywhere, which is what made the first version of this check wrong.
+  #
+  # GL_PIN=1 forces the pin on, GL_PIN=0 forces it off, for when the detection
+  # is wrong or you want to A/B it.
+  other_gpu = Dir.glob('/sys/class/drm/renderD*/device/vendor').any? { |f|
+    (File.read(f).strip.downcase rescue '0x10de') != '0x10de'
+  }
+  pin_gl  = ENV['GL_PIN'] ? ENV['GL_PIN'] == '1' : !other_gpu
+  igpu    = pin_gl \
+    ? "export __GLX_VENDOR_LIBRARY_NAME=nvidia && export OSTRICH_ALLOW_NVIDIA_GLX=1" \
+    : "unset __GLX_VENDOR_LIBRARY_NAME"
+  # Viewer size. The GL viewer has a large fixed per-frame cost that dwarfs the
+  # pixel count, so this is about fitting the VNC desktop, not about speed.
+  igpu   += " && export OSTRICH_GL_WIDTH=#{ENV['GL_WIDTH'] || 1280}" \
+            " && export OSTRICH_GL_HEIGHT=#{ENV['GL_HEIGHT'] || 720}"
 
   # Plain ROS + localhost discovery, for rviz / tf2_echo / rqt panes.
   ros     = "#{igpu} && source /opt/ros/jazzy/setup.bash && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST && #{dds}"
@@ -113,7 +139,11 @@ windows:
         - <%= exec_sh %> bash -c '<%= ros %> && ros2 run rmw_zenoh_cpp rmw_zenohd; exec bash'
 <% end %>
   - demo:
-      layout: main-vertical
+      # tiled, not main-vertical: main-vertical gives the sim a 94-col main pane
+      # and squeezes node/rviz/drift into 35 columns, where elevation_node's log
+      # lines wrap to one character per row and are unreadable (tmux capture-pane
+      # needs -J to even grep them). Tiled splits 130x35 into four ~65x17 panes.
+      layout: tiled
       panes:
         - sim:
           - <%= exec_sh %> bash -c '<%= sim_env %> && echo "WORLD=<%= world %> ODOM_DRIFT=<%= drift %> VIEWER=<%= viewer %>" && <%= zenoh ? 'sleep 6 && ' : '' %>python3 -m examples.helhest_junior.odin_sim.node --ros-args <%= sim_args %>; exec bash'
