@@ -34,6 +34,23 @@ EXTRA='-p plan_actuate:=false' tmuxinator start sim-demo # plan but do not drive
 Panes: **sim**, **elevation_node**, **rviz2**, and **drift** — a live `tf2_echo odin_gt
 odin1_base_link`, i.e. the localization error as a number. Then `traj`, `shell`, `rqt` windows.
 
+### On a box where the checkouts are not under `$HOME` (dasenka)
+
+The same command, with nothing exported. Three things the template resolves per machine:
+
+| | how |
+|---|---|
+| `helhest_stack`, `helhest-singularity` | siblings of this worktree, via the symlink's realpath — **not** `$HOME/projects`, which does not exist on dasenka (`$HOME` is `/home/kuceral4` there; the checkouts are in `/local/kuceral4/projects`) |
+| `HELHEST_MOUNT` | the parent of that directory. `exec.sh` bind-mounts only what this names, and singularity mounts `$HOME` by itself — so without it nothing outside `$HOME` is visible in the container and every node dies on import |
+| `DISPLAY` | over `ssh -X` (the `dasenka` block in `~/.ssh/config` forwards X11) `$DISPLAY` is `localhost:N`, a tunnel back to the laptop — rviz and the GL window would render *there*, and the viewer would never reach the 3090 it is pinned to. When `$DISPLAY` looks forwarded the panes are pointed at a local X socket **this user owns** instead: on dasenka that is Xvfb `:77`, the display `vnc-dasenka` shows you (`:0` is gdm's greeter and is not ours to draw on) |
+
+Overrides for when the detection is wrong: `REPO`, `STACK`, `EXEC_SH`, `HELHEST_MOUNT`, and
+`X_DISPLAY` — `X_DISPLAY=$DISPLAY` puts rendering back down the ssh tunnel.
+
+So the whole flow on dasenka is `VIEWER=true tmuxinator start sim-demo`, then `vnc-dasenka` from
+the laptop. Note `tmuxinator start` on a session that already exists only *attaches* to it, so a
+session started with a different environment has to be killed first.
+
 ## Moving the robot
 
 The robot is **goal-driven**: it only moves when `elevation_node` publishes `/cmd_joints`, which
@@ -89,6 +106,8 @@ cannot see `rclpy`.
 ```bash
 EXEC=~/projects/helhest-singularity/exec.sh
 WT=~/projects/ostrich-odinsim
+# Paths are this laptop's. Where the checkouts live outside $HOME, exec.sh also needs to be
+# told what to bind-mount -- on dasenka: export HELHEST_MOUNT=/local/kuceral4
 
 # 1. the simulator
 $EXEC bash -c "source $WT/odin_env.sh && python3 -m examples.helhest_junior.odin_sim.node \

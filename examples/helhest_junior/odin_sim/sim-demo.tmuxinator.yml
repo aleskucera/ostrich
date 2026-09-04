@@ -26,13 +26,40 @@
 # Panes: sim, elevation_node, rviz2, drift (live truth-vs-estimate readout), then shell and rqt.
 
 <%
-  home    = ENV['HOME']
   # tmuxinator renders this through Erubis inside Project.load(path), so the local `path` (the
   # ~/.config/tmuxinator symlink) is in scope; realpath follows it back into the worktree.
   # REPO is the escape hatch if a future tmuxinator renames that local.
   repo    = ENV['REPO'] || File.expand_path('../../..', File.dirname(File.realpath(path)))
-  stack   = ENV['STACK'] || "#{home}/projects/helhest_stack"
-  exec_sh = ENV['EXEC_SH'] || "#{home}/projects/helhest-singularity/exec.sh"
+
+  # The other two checkouts are SIBLINGS of this worktree -- not "#{ENV['HOME']}/projects".
+  # On dasenka $HOME is /home/kuceral4 while everything lives in /local/kuceral4/projects, so
+  # anything derived from $HOME renders paths that do not exist there. STACK / EXEC_SH stay as
+  # overrides for a layout that is not side-by-side.
+  projects = File.dirname(repo)
+  stack   = ENV['STACK'] || "#{projects}/helhest_stack"
+  exec_sh = ENV['EXEC_SH'] || "#{projects}/helhest-singularity/exec.sh"
+
+  # exec.sh bind-mounts ONLY what HELHEST_MOUNT names, and singularity mounts $HOME by itself --
+  # so on a box where the checkouts live outside $HOME, without this nothing is visible inside the
+  # container and every node dies on import. Prefixed onto the launcher rather than exported,
+  # because panes inherit the tmux SERVER's environment, not that of the shell that started them.
+  exec_sh = "HELHEST_MOUNT=#{ENV['HELHEST_MOUNT'] || File.dirname(projects)} #{exec_sh}"
+
+  # X DISPLAY. Over `ssh -X` (the dasenka block in ~/.ssh/config sets ForwardX11), $DISPLAY is
+  # "localhost:N" -- a tunnel back to the laptop. Inherited by the panes, that renders rviz and
+  # ostrich's GL window on the WRONG machine: slow over the wire, and the viewer never reaches
+  # the 3090 it is pinned to. A socket in /tmp/.X11-unix owned by this user is a real display on
+  # THIS box (dasenka: Xvfb :77, exported by x11vnc -- see start-vnc.sh); prefer it, and pick the
+  # highest, since :0 there is gdm's greeter and is not ours to draw on.
+  # Only fires when $DISPLAY is ssh-forwarded, so a local session is left alone.
+  # X_DISPLAY overrides, including back to the tunnel: X_DISPLAY=$DISPLAY restores forwarding.
+  local_x = Dir.glob('/tmp/.X11-unix/X*')
+    .select { |s| (File.stat(s).uid == Process.uid rescue false) }
+    .map { |s| File.basename(s)[1..] }
+    .sort_by(&:to_i).last
+  display = ENV['X_DISPLAY'] \
+    || ((ENV['DISPLAY'].to_s.start_with?('localhost:') && local_x) ? ":#{local_x}" : nil)
+  exec_sh = "DISPLAY=#{display} #{exec_sh}" if display
 
   world   = ENV['WORLD']  || 'pillars'
   drift   = ENV['ODOM_DRIFT'] || '1.0'
