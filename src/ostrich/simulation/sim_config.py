@@ -1,7 +1,7 @@
+import os
+import pathlib
 from dataclasses import dataclass
 from enum import Enum
-import os as _os
-import sys as _sys
 from typing import Literal
 
 import newton
@@ -36,6 +36,12 @@ class SimulationConfig:
 class RenderingConfig:
     """Parameters for rendering the simulation to a USD file.
 
+    ``viewer_width``/``viewer_height`` size the ``gl`` window. They default to
+    1280x720 rather than newton's 1920x1080 because the per-frame present cost
+    scales with pixels, and on a host-memory framebuffer (Xvfb, VNC) that
+    dominates: measured on an RTX 3090, 1920x1080 held a sim to 0.88x real time
+    and 1280x720 reached 0.98x, while 1024x576 gained nothing further.
+
     ``real_time`` only affects the ``gl`` viewer: it paces the interactive
     loop so one rendered frame takes as long in wall-clock as it covers in
     sim time. Off, the loop runs as fast as the solver does, which for a
@@ -48,6 +54,8 @@ class RenderingConfig:
     usd_scaling: float | None = 100.0
     start_paused: bool = True
     real_time: bool = True
+    viewer_width: int = 1280
+    viewer_height: int = 720
     world_offset_x: float = 20.0
     world_offset_y: float = 20.0
 
@@ -55,6 +63,9 @@ class RenderingConfig:
         """
         Factory method to create the appropriate viewer instance.
         """
+        if self.vis_type == "gl":
+            _keep_glx_off_the_compute_gpu()
+
         if self.vis_type == "usd":
             return newton.viewer.ViewerUSD(
                 output_path=self.usd_file,
@@ -63,43 +74,103 @@ class RenderingConfig:
                 num_frames=num_segments,
             )
         elif self.vis_type == "gl":
-            _unpin_gl_from_nvidia()
-            return newton.viewer.ViewerGL()
+            return newton.viewer.ViewerGL(width=self.viewer_width, height=self.viewer_height)
         elif self.vis_type == "null" or self.vis_type is None:
             return newton.viewer.ViewerNull(num_segments)
         else:
             raise ValueError(f"Unsupported rendering type: {self.vis_type}")
 
 
-def _unpin_gl_from_nvidia() -> None:
-    """Move OpenGL off the NVIDIA GPU before the GL context is created.
 
-    When CUDA graph launches and OpenGL contend for the same GPU, the NVIDIA driver's scheduler
-    can fail to invalidate an active compute QMD and kill the context:
+
+def _keep_glx_off_the_compute_gpu():
+    """Stop OpenGL being pinned to the same NVIDIA GPU warp computes on.
+
+    With ``__GLX_VENDOR_LIBRARY_NAME=nvidia`` (a common setting on hybrid
+    laptops, and a Hyprland/omarchy default), GL rendering and warp's CUDA
+    graph launches contend for one GPU. The NVIDIA scheduler eventually fails
+    to invalidate an active compute QMD and kills the context::
 
         NVRM: Xid 13, Graphics Exception: SKEDCHECK22_INVALIDATE_ACTIVE_QMD failed
 
-    The application only sees the wreckage one readback later -- "CUDA error 719: unspecified
-    launch failure" raised inside `wp.capture_launch`, which reads like a physics divergence and
-    is why this cost days to find. Measured on an RTX A500 laptop: any GL example dies within
-    ~60 s, `examples/helhest/lidar_teleop.py` included; headless never faults.
+    The process only notices one readback later, as **CUDA error 719** -- which
+    reads as a physics divergence, not a driver fault, and has cost real
+    debugging time. Headless runs never hit it.
 
-    `__GLX_VENDOR_LIBRARY_NAME=nvidia` (standard NVIDIA-on-Hyprland boilerplate, inherited by
-    every process in the session) is what forces GLX onto the dGPU. It is only a manual override:
-    with it gone, libglvnd asks the GLX server which vendor to use and picks the integrated GPU
-    here, or NVIDIA on a machine that has nothing else. Removing it is therefore safe everywhere,
-    and it is read lazily at vendor-lookup time -- unsetting it now, before ViewerGL builds its
-    window, is early enough.
+    How quickly it bites depends on how much CUDA is running alongside: with a
+    second heavy consumer (an elevation node) a GL example dies in under a
+    minute, but examples/helhest_junior/control.py alone soaked 5 minutes and
+    25k steps on the discrete GPU with a state readback every step and no Xid at
+    all. So the pin is a real risk, not a certainty -- see the doc before
+    assuming the iGPU is the only option.
 
-    Nothing is lost: CUDA never goes through libglvnd and stays on the dGPU, and ViewerGL does
-    not use GL/CUDA interop. Full write-up: docs/getting-started/nvidia-gl-xid.md.
+    Clearing the variable sends GL to the integrated GPU and leaves the discrete
+    one for compute. CUDA is unaffected: it never goes through libglvnd, and
+    ViewerGL needs no GL/CUDA interop.
+
+    On a machine whose *only* GPU is the NVIDIA one there is no second vendor to
+    fall back to, so set ``OSTRICH_ALLOW_NVIDIA_GLX=1`` to keep the pin. See
+    docs/gl_viewer_gpu_contention.md.
     """
-    if _os.environ.pop("__GLX_VENDOR_LIBRARY_NAME", "").lower() != "nvidia":
+    if os.environ.get("__GLX_VENDOR_LIBRARY_NAME") != "nvidia":
         return
+    if not _has_non_nvidia_render_gpu():
+        # NVIDIA-only machine: clearing the pin would drop GL onto llvmpipe and
+        # render in software, which costs far more than the contention risk.
+        print(
+            "WARNING: __GLX_VENDOR_LIBRARY_NAME=nvidia and no non-NVIDIA render "
+            "GPU is present, so OpenGL and CUDA must share the GPU. Keeping the "
+            "pin -- clearing it would fall back to software rendering. Watch for "
+            "NVIDIA Xid 13 surfacing as a misleading 'CUDA error 719'. "
+            "See docs/gl_viewer_gpu_contention.md."
+        )
+        return
+    if os.environ.get("OSTRICH_ALLOW_NVIDIA_GLX") == "1":
+        print(
+            "WARNING: __GLX_VENDOR_LIBRARY_NAME=nvidia with OSTRICH_ALLOW_NVIDIA_GLX=1. "
+            "GL and CUDA share the discrete GPU. Risk of Xid 13 surfacing as "
+            "'CUDA error 719' -- likeliest with another heavy CUDA process on the "
+            "same card. See docs/gl_viewer_gpu_contention.md."
+        )
+        return
+    del os.environ["__GLX_VENDOR_LIBRARY_NAME"]
     print(
-        "  OpenGL was pinned to the NVIDIA GPU (__GLX_VENDOR_LIBRARY_NAME=nvidia); rendering on\n"
-        "  the integrated GPU instead. GL sharing the GPU with CUDA graphs kills the run after\n"
-        "  ~60 s with a misleading 'CUDA error 719' (really NVIDIA Xid 13).\n"
-        "  See docs/getting-started/nvidia-gl-xid.md. CUDA is unaffected.",
-        file=_sys.stderr,
+        "INFO: cleared __GLX_VENDOR_LIBRARY_NAME=nvidia so OpenGL renders on the "
+        "integrated GPU and leaves the discrete one for CUDA. Sharing them trips "
+        "NVIDIA Xid 13, which surfaces as a misleading 'CUDA error 719'. "
+        "Set OSTRICH_ALLOW_NVIDIA_GLX=1 to keep the pin (single-GPU machines)."
     )
+
+
+def _has_non_nvidia_render_gpu() -> bool:
+    """Whether a non-NVIDIA GPU that can actually render is present.
+
+    Clearing the GLX pin only helps if something else can drive the rendering.
+    DRM exposes a render node (``renderD*``) for every GPU with a 3D engine, so
+    a non-NVIDIA vendor id among them means a real second GPU -- an integrated
+    Intel or AMD one, typically.
+
+    Checking libglvnd's installed vendors instead is not enough, and that was
+    the earlier bug here: Mesa ships nearly everywhere, so its vendor file is
+    present even on a machine whose only GPUs are NVIDIA -- where dropping the
+    pin lands on llvmpipe and renders in software. Measured on a 2x RTX 3090
+    box driving an Xvfb display, that took a sim from real time to 0.09x.
+
+    Display-only devices, such as a server's ASPEED BMC, have no render node
+    and are correctly ignored. Absent the DRM directory we assume a second GPU
+    exists, since the pin is normally only set on hybrid machines anyway.
+    """
+    NVIDIA = "0x10de"
+    try:
+        nodes = sorted(pathlib.Path("/sys/class/drm").glob("renderD*"))
+    except OSError:
+        return True
+    if not nodes:
+        return True
+    for node in nodes:
+        try:
+            if (node / "device" / "vendor").read_text().strip().lower() != NVIDIA:
+                return True
+        except OSError:
+            continue
+    return False

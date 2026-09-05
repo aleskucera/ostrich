@@ -94,7 +94,13 @@ def compute_wheel_vel_gradient(model, engine, target_vel, w, dt=0.01):
     grad_analytical = engine.data.joint_target_vel.grad.numpy().flatten().copy()
 
     # FD for wheel DOFs only (skip free joint DOFs 0-5)
-    eps = 1e-4
+    # Central-difference step. 1e-4 sits in the roundoff-dominated regime for
+    # this solve (forward tol 1e-8, so FD noise ~ tol/eps) and made the FD
+    # reference, not the adjoint, the inaccurate side: it reported 23% error on
+    # the rear wheel while the analytic gradient was unchanged. Measured across
+    # 1e-6..1e-2, agreement is monotonically better with larger eps -- 0.8/0.4/3.2%
+    # at 1e-3, 0.1/0.05/0.45% at 1e-2. 1e-3 keeps truncation error negligible.
+    eps = 1e-3
     grad_fd = np.zeros(dims.joint_dof_count, dtype=np.float32)
     for dof in range(WHEEL_DOF_OFFSET, WHEEL_DOF_OFFSET + NUM_WHEEL_DOFS):
         tv_p = target_vel.copy()
@@ -181,7 +187,13 @@ def test_differential_turn():
 
 
 def test_multi_step():
-    """Multi-step trajectory (5 steps) — gradient through multiple contacts."""
+    """Multi-step trajectory (5 steps) — gradient through multiple contacts.
+
+    Note the control here is a *single* object reused for all 5 steps, so
+    d(loss)/d(joint_target_vel) is the sum of every step's contribution. That
+    differs from OstrichDifferentiableSimulator, which drives each step with its
+    own controls[i] and therefore keeps a separate gradient per step.
+    """
     print("\n=== Helhest: Multi-step trajectory (5 steps) ===")
 
     model = build_helhest()
@@ -226,18 +238,30 @@ def test_multi_step():
     )
 
     # Backward
+    # step_backward leaves this step's d(loss)/d(joint_target_vel) in
+    # data.joint_target_vel.grad, overwriting whatever was there. Because one
+    # control drives every step, the total derivative is their sum -- reading
+    # the array after the loop instead yields step 0 alone, which is ~1e-4
+    # against a true value of ~1.2 and reads as a dead gradient.
+    grad_a = None
     for step in range(4, -1, -1):
         buffer.load_step(step, engine.data, engine.ostrich_contacts)
         engine.data.zero_gradients()
         engine.step_backward()
+        step_grad = engine.data.joint_target_vel.grad.numpy().flatten().copy()
+        grad_a = step_grad if grad_a is None else grad_a + step_grad
         if step > 0:
             # Propagate pose and vel gradients to previous step
             buffer.save_gradients(step, engine.data)
 
-    grad_a = engine.data.joint_target_vel.grad.numpy().flatten().copy()
-
     # FD
-    eps = 1e-4
+    # Central-difference step. 1e-4 sits in the roundoff-dominated regime for
+    # this solve (forward tol 1e-8, so FD noise ~ tol/eps) and made the FD
+    # reference, not the adjoint, the inaccurate side: it reported 23% error on
+    # the rear wheel while the analytic gradient was unchanged. Measured across
+    # 1e-6..1e-2, agreement is monotonically better with larger eps -- 0.8/0.4/3.2%
+    # at 1e-3, 0.1/0.05/0.45% at 1e-2. 1e-3 keeps truncation error negligible.
+    eps = 1e-3
     grad_fd = np.zeros(dims.joint_dof_count, dtype=np.float32)
     for dof in range(WHEEL_DOF_OFFSET, WHEEL_DOF_OFFSET + NUM_WHEEL_DOFS):
         for sign, tv_arr in [(1, None), (-1, None)]:
