@@ -68,6 +68,13 @@ class EngineData:
         # =========================================================================
         # External force
         self.ext_force = _alloc((dims.body_count,), wp.spatial_vector, alloc_grad_arrays)
+        # Belief width for the adjoint's contact clamp (world-frame position
+        # noise sd per axis). Zero in the forward pass; step_backward sets it
+        # from config.adjoint.belief_sigma and resets it.
+        self.belief_sigma = wp.vec3(0.0, 0.0, 0.0)
+        # Per-contact mode override for per-mode enumeration in the adjoint:
+        # 0 = none (hard/belief clamp), 1 = forced active, 2 = forced separated.
+        self.contact_mode_override = _alloc((dims.contact_count,), wp.int32)
 
         # State of bodies (q - position, u - velocity)
         # requires_grad in differentiable mode so the tape-VJP pose pull-back

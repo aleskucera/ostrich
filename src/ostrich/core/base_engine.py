@@ -534,6 +534,8 @@ class OstrichEngineBase(SolverBase):
         from ostrich.adjoint import freeze_contact_mode_kernel
         from ostrich.adjoint import freeze_contact_mode_soft_kernel
 
+        # Belief-weighted contact clamp for the adjoint only (zero = hard).
+        self.data.belief_sigma = wp.vec3(*[float(v) for v in self.config.adjoint.belief_sigma])
         compute_linear_system(
             self.ostrich_model, self.ostrich_contacts, self.data, self.config, self.dims
         )
@@ -733,6 +735,7 @@ class OstrichEngineBase(SolverBase):
             self.ostrich_model, self.ostrich_contacts, self.data, self.config,
             self.dims, pose_vjp=pose_vjp,
         )
+        self.data.belief_sigma = wp.vec3(0.0, 0.0, 0.0)
 
         if self.adjoint_logger:
             wp.copy(dest=self.data.pcr_iter_count, src=self.cr_solver.iter_count)

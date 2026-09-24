@@ -441,7 +441,20 @@ class AdjointConfig:
     regularization: float = 0.0
     gradient_normalization: bool = False
 
+    # Belief-weighted adjoint (2026-09-06, branch exp/belief-weighted-adjoint):
+    # per-axis sd (m) of an injected world-frame position noise. When any
+    # component is > 0, the adjoint's normal-contact clamp uses the expected
+    # complementarity E[min(gap + eps, virtual penetration)] whose derivatives
+    # are the branch win probabilities Phi(z) (Clark 1961) instead of the hard
+    # active-set selector. The forward pass is untouched. Zero = hard adjoint.
+    belief_sigma: tuple = (0.0, 0.0, 0.0)
+
     def __post_init__(self):
+        if len(self.belief_sigma) != 3 or any(v < 0 for v in self.belief_sigma):
+            raise ValueError(
+                "adjoint.belief_sigma must be three non-negative floats, "
+                f"got {self.belief_sigma!r}"
+            )
         if self.friction_linearization not in ("true", "frozen"):
             raise ValueError(
                 "adjoint.friction_linearization must be 'true' or 'frozen', "
