@@ -1,5 +1,5 @@
 import warp as wp
-from ostrich.mechanics import scaled_fisher_burmeister_diff
+from ostrich.mechanics import scaled_fisher_burmeister_diff, belief_min_diff
 
 # Contact FB scaling alpha. Default 1.0 preserves current behavior bit-exactly
 # (same arithmetic); the submitted-paper terrain experiment used 0.5 (softer
@@ -69,6 +69,8 @@ def compute_contact_core(
     compliance: float,
     fb_eps_sq: float,
     contact_mode: wp.int32,
+    belief_sigma: wp.vec3,
+    override: wp.int32,
 ):
     """
     Computes all Jacobians and contact residuals dynamically.
@@ -123,8 +125,30 @@ def compute_contact_core(
         phi_n = signed_dist
         dphi_dc_n = 1.0
         dphi_dlambda_n = 0.0
+    elif override == 1:
+        # Per-mode enumeration (adjoint only): forced ACTIVE branch of
+        # min(alpha*gap, precond*lambda): the gap row, rigid.
+        phi_n = CONTACT_FB_ALPHA * signed_dist
+        dphi_dc_n = CONTACT_FB_ALPHA
+        dphi_dlambda_n = 0.0
+    elif override == 2:
+        # Forced SEPARATED branch: the impulse row, decoupled from the body.
+        phi_n = precond * f_n
+        dphi_dc_n = 0.0
+        dphi_dlambda_n = precond
     else:
-        phi_n, dphi_dc_n, dphi_dlambda_n = scaled_fisher_burmeister_diff(signed_dist, f_n, CONTACT_FB_ALPHA, precond, fb_eps_sq)
+        # Belief-weighted clamp (adjoint only; belief_sigma is zero in the
+        # forward pass). Width of the gap under an injected world-frame
+        # position noise with per-axis sd belief_sigma: w = sqrt(n^T S n).
+        w_belief = wp.sqrt(
+            n[0] * n[0] * belief_sigma[0] * belief_sigma[0]
+            + n[1] * n[1] * belief_sigma[1] * belief_sigma[1]
+            + n[2] * n[2] * belief_sigma[2] * belief_sigma[2]
+        )
+        if w_belief > 0.0:
+            phi_n, dphi_dc_n, dphi_dlambda_n = belief_min_diff(signed_dist, f_n, CONTACT_FB_ALPHA, precond, w_belief)
+        else:
+            phi_n, dphi_dc_n, dphi_dlambda_n = scaled_fisher_burmeister_diff(signed_dist, f_n, CONTACT_FB_ALPHA, precond, fb_eps_sq)
 
     # --- 4. Final Solver Terms ---
     J_hat_0 = dphi_dc_n * J0
@@ -171,6 +195,8 @@ def contact_residual_kernel(
     compliance: wp.float32,
     fb_eps_sq: wp.float32,
     contact_mode: wp.int32,
+    belief_sigma: wp.vec3,
+    contact_mode_override: wp.array(dtype=wp.int32, ndim=2),
     # Outputs
     res_d: wp.array(dtype=wp.spatial_vector, ndim=2),
     res_n: wp.array(dtype=wp.float32, ndim=2),
@@ -214,6 +240,7 @@ def contact_residual_kernel(
     p1 = contact_point1[world_idx, contact_idx]
     thickness0 = contact_thickness0[world_idx, contact_idx]
     thickness1 = contact_thickness1[world_idx, contact_idx]
+    ovr = contact_mode_override[world_idx, contact_idx]
 
     d_res_d0, d_res_d1, res_n_val, J0, J1, c_val = compute_contact_core(
         body0,
@@ -238,6 +265,8 @@ def contact_residual_kernel(
         compliance,
         fb_eps_sq,
         contact_mode,
+        belief_sigma,
+        ovr,
     )
 
     if body0 >= 0:
@@ -276,6 +305,8 @@ def contact_constraint_kernel(
     compliance: wp.float32,
     fb_eps_sq: wp.float32,
     contact_mode: wp.int32,
+    belief_sigma: wp.vec3,
+    contact_mode_override: wp.array(dtype=wp.int32, ndim=2),
     # Outputs
     constr_active_mask: wp.array(dtype=wp.float32, ndim=2),
     constr_body_idx: wp.array(dtype=wp.int32, ndim=3),
@@ -333,6 +364,7 @@ def contact_constraint_kernel(
     p1 = contact_point1[world_idx, contact_idx]
     thickness0 = contact_thickness0[world_idx, contact_idx]
     thickness1 = contact_thickness1[world_idx, contact_idx]
+    ovr = contact_mode_override[world_idx, contact_idx]
 
     d_res_d0, d_res_d1, res_n_val, J0, J1, c_val = compute_contact_core(
         body0,
@@ -357,6 +389,8 @@ def contact_constraint_kernel(
         compliance,
         fb_eps_sq,
         contact_mode,
+        belief_sigma,
+        ovr,
     )
 
     constr_active_mask[world_idx, contact_idx] = 1.0
@@ -474,6 +508,8 @@ def batch_contact_residual_kernel(
         compliance,
         fb_eps_sq,
         contact_mode,
+        wp.vec3(0.0, 0.0, 0.0),
+        0,
     )
 
     if body0 >= 0:
@@ -591,6 +627,8 @@ def fused_batch_contact_residual_kernel(
             compliance,
             fb_eps_sq,
             contact_mode,
+            wp.vec3(0.0, 0.0, 0.0),
+            0,
         )
 
         if body0 >= 0:

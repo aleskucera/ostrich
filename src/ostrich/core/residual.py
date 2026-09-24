@@ -123,6 +123,8 @@ def compute_residual(
             config.compliance.contact,
             config.compliance.contact_fb_smooth_eps_sq,
             config.relaxation.contact_mode,
+            data.belief_sigma,
+            data.contact_mode_override,
         ],
         outputs=[
             data.res.d_spatial,

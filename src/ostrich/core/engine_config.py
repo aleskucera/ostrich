@@ -447,14 +447,30 @@ class AdjointConfig:
     gradient_normalization: bool = False
 
     # Contact compliance used in the adjoint's normal rows instead of
-    # compliance.contact. The forward's compliance.contact (1e-4) is a
-    # Newton-step damper that the residual does not contain, so reusing it
-    # made the adjoint differentiate a spring contact (28% error against
-    # per-step FD on a loaded Helhest). Zero leaves the system near-singular
-    # for redundant contact points (55%); 1e-6 measured 1.7%.
+    # compliance.contact, which in the forward is only a Newton-step damper
+    # (the residual does not contain it); reusing it made the adjoint
+    # differentiate a spring contact. Against a tightly converged forward
+    # (nr.atol ~1e-9) the exact value 0 matches per-step FD best (0.3-1.3%);
+    # at the default nr.atol=1e-3 Newton stops early and the forward behaves
+    # slightly soft. 1e-6 is kept: on the real tasks, with their 16-iteration
+    # backward solve, it differs from 0 by 4-12% (cos >= 0.9997) and the
+    # backward solve converges better.
     contact_compliance: float = 1e-6
 
+    # Belief-weighted adjoint (2026-09-06, branch exp/belief-weighted-adjoint):
+    # per-axis sd (m) of an injected world-frame position noise. When any
+    # component is > 0, the adjoint's normal-contact clamp uses the expected
+    # complementarity E[min(gap + eps, virtual penetration)] whose derivatives
+    # are the branch win probabilities Phi(z) (Clark 1961) instead of the hard
+    # active-set selector. The forward pass is untouched. Zero = hard adjoint.
+    belief_sigma: tuple = (0.0, 0.0, 0.0)
+
     def __post_init__(self):
+        if len(self.belief_sigma) != 3 or any(v < 0 for v in self.belief_sigma):
+            raise ValueError(
+                "adjoint.belief_sigma must be three non-negative floats, "
+                f"got {self.belief_sigma!r}"
+            )
         if self.friction_linearization not in ("true", "frozen"):
             raise ValueError(
                 "adjoint.friction_linearization must be 'true' or 'frozen', "

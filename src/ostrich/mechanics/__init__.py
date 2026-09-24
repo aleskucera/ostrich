@@ -7,7 +7,7 @@ contact-frame basis (geometry); and the Fisher-Burmeister complementarity
 function used to formulate non-smooth contact (contact mechanics).
 """
 from .complementarity import scaled_fisher_burmeister
-from .complementarity import scaled_fisher_burmeister_diff
+from .complementarity import scaled_fisher_burmeister_diff, belief_min_diff
 from .geometry import orthogonal_basis
 from .kinematic_mapping import G_matvec
 from .kinematic_mapping import Gt_matvec
