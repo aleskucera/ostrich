@@ -1,0 +1,1 @@
+{"file": "hard_trial19.json", "which": "best_params", "trial": 19, "arm": "hard", "nominal": {"loss": 0.024951070697330616, "pos_err": 0.0569094162792133, "speed": 0.07862076833190519, "success": true}, "robust": {"mean_loss": 0.03534512627658064, "success_rate": 1.0, "mean_pos_err": 0.09592253131826867}}

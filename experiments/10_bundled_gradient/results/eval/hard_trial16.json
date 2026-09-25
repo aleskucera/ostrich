@@ -1,0 +1,1 @@
+{"file": "hard_trial16.json", "which": "best_params", "trial": 16, "arm": "hard", "nominal": {"loss": 0.03280416555723643, "pos_err": 0.07725265836117447, "speed": 0.059477313317894666, "success": true}, "robust": {"mean_loss": 0.038061548433038675, "success_rate": 1.0, "mean_pos_err": 0.09212617269351117}}

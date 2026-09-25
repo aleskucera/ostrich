@@ -1,0 +1,1 @@
+{"file": "fo_trial15.json", "which": "best_params", "trial": 15, "arm": "fo", "nominal": {"loss": 0.023969262378890365, "pos_err": 0.056368293350225314, "speed": 0.07823588986657942, "success": true}, "robust": {"mean_loss": 0.02913339500553326, "success_rate": 1.0, "mean_pos_err": 0.07225967666731298}}

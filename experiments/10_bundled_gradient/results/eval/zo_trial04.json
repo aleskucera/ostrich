@@ -1,0 +1,1 @@
+{"file": "zo_trial04.json", "which": "best_params", "trial": 4, "arm": "zo", "nominal": {"loss": 0.03819754490011538, "pos_err": 0.08036106265955921, "speed": 0.18453690654315522, "success": true}, "robust": {"mean_loss": 0.041058541795918765, "success_rate": 1.0, "mean_pos_err": 0.077158238119301}}

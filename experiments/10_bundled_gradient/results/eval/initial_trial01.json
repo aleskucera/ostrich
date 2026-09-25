@@ -1,0 +1,1 @@
+{"file": "hard_trial01.json", "which": "initial", "trial": 1, "arm": "initial", "nominal": {"loss": 1.7775828438618861, "pos_err": 1.0602107235507208, "speed": 0.7047538902402691, "success": false}, "robust": {"mean_loss": 1.7717106808129985, "success_rate": 0.0, "mean_pos_err": 1.0544729718522274}}

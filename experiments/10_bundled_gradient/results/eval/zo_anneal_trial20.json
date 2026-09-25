@@ -1,0 +1,1 @@
+{"file": "zo_anneal_trial20.json", "which": "best_params", "trial": 20, "arm": "zo_anneal", "nominal": {"loss": 0.027713315024395377, "pos_err": 0.0939578682062282, "speed": 0.21185079069913698, "success": true}, "robust": {"mean_loss": 0.0314139598920528, "success_rate": 1.0, "mean_pos_err": 0.10579396819567638}}
