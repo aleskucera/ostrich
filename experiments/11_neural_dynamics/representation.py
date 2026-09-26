@@ -78,20 +78,45 @@ def generalized_state(body_q, body_qd, wheel_axis):
     return torch.cat([p, qc, angle, w, v, rate], -1)
 
 
-# ---------------- contacts (flat ground, NeRD slot rule) ----------------
-def contact_features(body_q, slot_body, slot_point0, slot_thickness):
+# ---------------- contacts (NeRD slot rule) ----------------
+def height_normal(terrain, x, y):
+    """Height and unit normal of the heightfield facet under (x, y), with Newton's
+    triangulation (see terrain.py); points outside the grid use the border cell's
+    plane. terrain: dict H (nrow, ncol), origin (2,), cell. Returns z (...), normal (..., 3)."""
+    H, cell = terrain["H"], terrain["cell"]
+    nrow, ncol = H.shape
+    gx, gy = (x - terrain["origin"][0]) / cell, (y - terrain["origin"][1]) / cell
+    c = torch.clamp(torch.floor(gx), 0, ncol - 2).long()
+    r = torch.clamp(torch.floor(gy), 0, nrow - 2).long()
+    u, v = gx - c, gy - r
+    h00, h10, h01, h11 = H[r, c], H[r, c + 1], H[r + 1, c], H[r + 1, c + 1]
+    lower = u >= v                                     # tri 0 (p00, p10, p11), else tri 1 (p00, p11, p01)
+    zu = torch.where(lower, h10 - h00, h11 - h01)
+    zv = torch.where(lower, h11 - h10, h01 - h00)
+    n = torch.stack([-zu / cell, -zv / cell, torch.ones_like(zu)], -1)
+    return h00 + u * zu + v * zv, n / n.norm(dim=-1, keepdim=True)
+
+
+def contact_features(body_q, slot_body, slot_point0, slot_thickness, terrain=None):
     """Per-slot ground contact quantities in WORLD frame (NeRD collision_detection_ground).
 
     Returns point1 (..., S, 3), normal (..., S, 3), depth (..., S), mask (..., S).
-    depth is the height of the body-fixed point above the plane (NeRD does not
-    subtract the radius); mask = depth < max(4 thickness, 0.12).
+    Flat ground (terrain None): depth is the height of the body-fixed point above
+    the plane (NeRD does not subtract the radius). On a heightfield, the plane is
+    the facet under the point: depth is the signed distance to that facet's plane
+    along its normal, point1 the projection. mask = depth < max(4 thickness, 0.12).
     """
     bq = body_q[..., slot_body, :]                                    # (..., S, 7)
     p_w = bq[..., :3] + quat_rotate(bq[..., 3:], slot_point0)
-    depth = p_w[..., 2]
-    point1 = torch.cat([p_w[..., :2], torch.zeros_like(p_w[..., 2:])], -1)
-    normal = torch.zeros_like(p_w)
-    normal[..., 2] = 1.0
+    if terrain is None:
+        depth = p_w[..., 2]
+        point1 = torch.cat([p_w[..., :2], torch.zeros_like(p_w[..., 2:])], -1)
+        normal = torch.zeros_like(p_w)
+        normal[..., 2] = 1.0
+    else:
+        z, normal = height_normal(terrain, p_w[..., 0], p_w[..., 1])
+        depth = (p_w[..., 2] - z) * normal[..., 2]
+        point1 = p_w - depth.unsqueeze(-1) * normal
     thresh = torch.clamp(CONTACT_DEPTH_UPPER_RATIO * slot_thickness, min=MIN_CONTACT_EVENT_THRESHOLD)
     return point1, normal, depth, depth < thresh
 

@@ -26,6 +26,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import generate as G  # noqa: E402
 import representation as R  # noqa: E402
+import terrain as TR  # noqa: E402
 
 
 def rollout(s0, controls, gains, rb, stepper, K, scale, sd_base, gen):
@@ -55,15 +56,18 @@ def main():
         last = torch.tensor(d["next_states"][-1:], dtype=torch.float64)
         controls = torch.tensor(d["controls"][:], dtype=torch.float64)
         gains = torch.tensor(d["gains"][:], dtype=torch.float64)
+        terrain = None
+        if "terrain_H" in d:
+            terrain = TR.Terrain(d["terrain_H"][:], *map(float, d.attrs["terrain_origin"]), float(d.attrs["terrain_cell"]))
     T, N = controls.shape[:2]
     gen = torch.Generator().manual_seed(a.seed)
-    rb = G.Robot(G.robot.build_model(1), "cpu")
+    rb = G.Robot(G.robot.build_model(1), "cpu", terrain)
     sd_base = torch.tensor([cfg["sigma_omega"]] * 3 + [cfg["sigma_v"]] * 3 + [cfg["sigma_rate"]] * 3, dtype=torch.float64)
     res = {"hard_data": torch.cat([states, last]).numpy()}
     t0 = time.perf_counter()
-    res["hard"] = rollout(states[0], controls, gains, rb, G.Stepper(N, cfg["dt"]), 1, 0.0, sd_base, gen).numpy()
+    res["hard"] = rollout(states[0], controls, gains, rb, G.Stepper(N, cfg["dt"], terrain), 1, 0.0, sd_base, gen).numpy()
     print(f"hard: {time.perf_counter() - t0:.0f}s", flush=True)
-    stepper = G.Stepper((a.worlds // a.k) * a.k, cfg["dt"])
+    stepper = G.Stepper((a.worlds // a.k) * a.k, cfg["dt"], terrain)
     for s in cfg["sigma_scales"]:
         res[f"smooth_{s}"] = rollout(states[0], controls, gains, rb, stepper, a.k, s, sd_base, gen).numpy()
         print(f"smooth {s}: {time.perf_counter() - t0:.0f}s", flush=True)

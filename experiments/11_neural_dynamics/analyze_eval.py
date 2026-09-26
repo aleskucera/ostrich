@@ -1,8 +1,9 @@
 """Summarize eval_models.py output (<grid>/eval.json) for one or more grids.
 
 One-step: 1 - R^2 against the model's own target (smoothed: minus the MC floor).
-Rollouts: mean errors at a few steps against the own reference rollout and
-against the hard simulator, mean +- sd over seeds.
+Rollouts: median-over-trajectories errors at a few steps against the own
+reference rollout and against the hard simulator (averaged over seeds), and the
+fraction of diverged trajectories at the last step.
 
     python analyze_eval.py results/grid1 results/hist10
 """
@@ -38,9 +39,9 @@ def main(grids):
         arms = [a for a in ARMS if a in runs]
         sizes = sorted({n for a in arms for n in runs[a]})
         print(f"===== {grid}")
-        print("reference gaps, pos [m] / rot [rad] / omega [rad/s] / vel [m/s] at steps", STEPS)
+        print("reference gaps (median), pos [m] / rot [rad] / omega [rad/s] / vel [m/s] at steps", STEPS)
         for k, v in r["reference_gaps"].items():
-            print(f"  {k:20s} " + "  ".join(f"{m} " + ",".join(f"{v[m][t]:.3f}" for t in STEPS) for m in METRICS))
+            print(f"  {k:20s} " + "  ".join(f"{m} " + ",".join(f"{v[m + '_median'][t]:.3f}" for t in STEPS) for m in METRICS))
         print("one-step 1-R^2 vs own target")
         for a in arms:
             print(f"  {a:8s} " + "  ".join(f"n={n}: " + ms([x["one_step"][own(a)]["all"] for x in runs[a][n]])
@@ -52,9 +53,10 @@ def main(grids):
                     if n not in runs[a]:
                         continue
                     rr = own(a) if ref == "own" else "hard"
-                    cells = [f"{m} " + ",".join(f"{np.mean([x['rollout'][rr][m][t] for x in runs[a][n]]):.3f}"
+                    cells = [f"{m} " + ",".join(f"{np.mean([x['rollout'][rr][m + '_median'][t] for x in runs[a][n]]):.3f}"
                                                 for t in STEPS) for m in METRICS]
-                    print(f"  {a:8s} n={n:6d}  " + "  ".join(cells))
+                    div = np.mean([x["rollout"][rr]["diverged"][STEPS[-1]] for x in runs[a][n]])
+                    print(f"  {a:8s} n={n:6d}  " + "  ".join(cells) + f"  diverged {div:.2f}")
 
 
 if __name__ == "__main__":

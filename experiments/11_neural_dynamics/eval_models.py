@@ -26,7 +26,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import representation as R  # noqa: E402
 from nerd_port import NeRDMLP  # noqa: E402
-from train import GROUPS, INPUT_KEYS, load  # noqa: E402
+from train import GROUPS, INPUT_KEYS, file_terrain, load  # noqa: E402
 
 
 def load_model(ck, dims, dev):
@@ -58,7 +58,7 @@ def rollout(model, s0, controls, gains, rb, history=1):
     for t in range(len(controls)):
         s = out[-1]
         bq, _ = R.bodies_from_generalized(s, rb["offsets"], rb["axis"], rb["com"])
-        past.append(R.model_inputs(s, *R.contact_features(bq, *rb["slots"]), controls[t], gains[t]))
+        past.append(R.model_inputs(s, *R.contact_features(bq, *rb["slots"], rb["terrain"]), controls[t], gains[t]))
         window = [past[max(t - j, 0)] for j in range(history - 1, -1, -1)]
         inp = {k: torch.cat([w[k] for w in window], -1) for k in INPUT_KEYS}
         pred = model({k: v.float() for k, v in inp.items()}).double()
@@ -67,13 +67,17 @@ def rollout(model, s0, controls, gains, rb, history=1):
 
 
 def state_errors(a, b):
-    """Per-step mean over trajectories of physical errors between (T+1, N, 19) rollouts."""
+    """Per-step physical errors between (T+1, N, 19) rollouts over the trajectories: the mean
+    (key <metric>), the median (<metric>_median), and the fraction diverged (position error
+    above 5 m or non-finite)."""
     q = R.quat_mul(R.quat_inv(a[..., 3:7]), b[..., 3:7])
     ang = 2 * torch.atan2(q[..., :3].norm(dim=-1), q[..., 3].abs())
     err = {"pos": (a[..., :3] - b[..., :3]).norm(dim=-1), "rot": ang,
            "omega": (a[..., 10:13] - b[..., 10:13]).norm(dim=-1), "vel": (a[..., 13:16] - b[..., 13:16]).norm(dim=-1),
            "rate": (a[..., 16:19] - b[..., 16:19]).norm(dim=-1) / np.sqrt(3)}
-    return {k: v.nan_to_num(nan=1e6).mean(1).tolist() for k, v in err.items()}
+    err = {k: v.nan_to_num(nan=1e6, posinf=1e6) for k, v in err.items()}
+    return ({k: v.mean(1).tolist() for k, v in err.items()} | {f"{k}_median": v.median(1).values.tolist() for k, v in err.items()}
+            | {"diverged": (err["pos"] > 5.0).double().mean(1).tolist()})
 
 
 def main():
@@ -99,9 +103,11 @@ def main():
         controls = torch.tensor(d["controls"][:], dtype=torch.float64, device=dev)
         gains = torch.tensor(d["gains"][:], dtype=torch.float64, device=dev)
         at = dict(d.attrs)
+        terrain = file_terrain(d, dev)
     t64 = lambda x: torch.tensor(np.asarray(x), dtype=torch.float64, device=dev)
     rb = {"offsets": t64(at["wheel_offsets"]), "axis": t64([0.0, 1.0, 0.0]), "com": t64(at["chassis_com"]),
-          "slots": (torch.tensor(at["slot_body"], device=dev), t64(at["slot_point0"]), t64(at["slot_thickness"]))}
+          "slots": (torch.tensor(at["slot_body"], device=dev), t64(at["slot_point0"]), t64(at["slot_thickness"])),
+          "terrain": terrain}
     refs = {k: torch.tensor(v, device=dev) for k, v in np.load(a.refs).items() if k not in ("dt", "k")}
 
     res = {"reference_gaps": {f"{x}_vs_{y}": state_errors(refs[x], refs[y])

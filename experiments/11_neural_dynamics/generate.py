@@ -1,5 +1,5 @@
-"""Generate NeRD-style datasets for the Helhest Junior on flat ground, with hard
-and smoothed one-step targets.
+"""Generate NeRD-style datasets for the Helhest Junior on flat ground or on a shared
+heightfield terrain (--terrain-seed), with hard and smoothed one-step targets.
 
 Phase 1 (trajectories, NeRD generate/trajectory_sampler.py):
   - Random initial states: x, y, yaw uniform; small roll and pitch; a
@@ -26,6 +26,7 @@ HDF5 (group "data", time-major (T, N, ...) like NeRD):
   target_single (S,T,N,19): ONE noisy copy per transition (for training on
   noisy samples, where the network does the averaging).
   attrs: the config (json), slot definition, sigma scales.
+  terrain (if any): terrain_H (nrow, ncol) dataset; attrs terrain_origin, terrain_cell, terrain_config.
 
     PYTHONPATH=src python generate.py --out data/flat_dt0.02_train.h5 --num-trajectories 1024 --seed 0
 """
@@ -47,6 +48,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import representation as R  # noqa: E402
 import robot  # noqa: E402
+import terrain as TR  # noqa: E402
 
 
 @dataclass
@@ -70,13 +72,15 @@ class GenConfig:
     lin_vel_max: float = 1.0
     ang_vel_max: float = 1.0
     wheel_rate_max: float = 8.0
+    terrain_seed: int = -1           # -1: flat ground; else terrain.generate(TerrainConfig(seed=...))
     seed: int = 0
 
 
 class Robot:
     """Constants of the robot as torch tensors (float64, on the given device)."""
 
-    def __init__(self, model, device):
+    def __init__(self, model, device, terrain=None):
+        self.terrain = None if terrain is None else terrain.tensors(device)
         self.axis = torch.tensor(robot.WHEEL_AXIS, device=device)
         self.offsets = torch.tensor(robot.wheel_offsets(model), device=device)
         self.com = torch.tensor(robot.body_com(model)[0], device=device)
@@ -88,14 +92,17 @@ class Robot:
 
 
 def lowest_point(rb: Robot, body_q):
-    """Height of the lowest robot point above z = 0: the exact cylinder bottom for the
-    wheels, the corners for the chassis boxes."""
-    _, _, depth, _ = R.contact_features(body_q, *rb.slots)
+    """Height of the lowest robot point above the ground: the exact cylinder bottom for
+    the wheels, the corners for the chassis boxes. On a terrain the wheel bottoms are
+    measured against the height under the wheel centre."""
+    _, _, depth, _ = R.contact_features(body_q, *rb.slots, rb.terrain)
     boxes = depth[..., ~rb.is_wheel].min(-1).values
     q_w = body_q[..., 1:, 3:]
     a_z = R.quat_rotate(q_w, rb.axis.expand_as(q_w[..., :3]))[..., 2].abs()      # axle tilt vs ground normal
     radius = rb.slots[2][rb.is_wheel][0]
     wheels = body_q[..., 1:, 2] - radius * torch.sqrt((1 - a_z ** 2).clamp(min=0)) - rb.wheel_half_width * a_z
+    if rb.terrain is not None:
+        wheels = wheels - R.height_normal(rb.terrain, body_q[..., 1:, 0], body_q[..., 1:, 1])[0]
     return torch.minimum(boxes, wheels.min(-1).values)
 
 
@@ -120,8 +127,9 @@ def sample_initial(cfg: GenConfig, rb: Robot, n: int, gen: torch.Generator, devi
 class Stepper:
     """One engine step for a batch of worlds with per-world state, controls and gains."""
 
-    def __init__(self, n_worlds, dt):
-        self.model = robot.build_model(n_worlds)
+    def __init__(self, n_worlds, dt, terrain=None):
+        self.model = robot.build_model(n_worlds, terrain=terrain)
+        self.pipeline = robot.collision_pipeline(self.model)
         self.engine = robot.create_engine(self.model, 1)
         self.n, self.dt = n_worlds, dt
         self.dofs = self.model.joint_dof_count // n_worlds
@@ -140,17 +148,22 @@ class Stepper:
         jtv = np.zeros((self.n, self.dofs), np.float32)
         jtv[:, robot.WHEEL_DOFS] = targets.float().cpu().numpy()
         self.control.joint_target_vel.assign(jtv.reshape(self.control.joint_target_vel.shape))
-        self.engine.step(self.a, self.b, self.control, self.model.collide(self.a), self.dt)
+        self.engine.step(self.a, self.b, self.control, self.model.collide(self.a, collision_pipeline=self.pipeline), self.dt)
         wp.synchronize()
         return (torch.tensor(self.b.body_q.numpy(), dtype=torch.float64, device=dev).reshape(self.n, 4, 7),
                 torch.tensor(self.b.body_qd.numpy(), dtype=torch.float64, device=dev).reshape(self.n, 4, 6))
 
 
+def make_terrain(cfg: GenConfig):
+    return None if cfg.terrain_seed < 0 else TR.generate(TR.TerrainConfig(seed=cfg.terrain_seed))
+
+
 def simulate_trajectories(cfg: GenConfig, gen: torch.Generator, log=print):
     """Phase 1. Returns (data dict of (T, N, ...) tensors, Robot, the trajectory Stepper)."""
     device = torch.device("cpu")      # bookkeeping on CPU; the simulator runs on warp's default device
-    traj = Stepper(cfg.batch_worlds, cfg.dt)
-    rb = Robot(traj.model, device)
+    terrain = make_terrain(cfg)
+    traj = Stepper(cfg.batch_worlds, cfg.dt, terrain)
+    rb = Robot(traj.model, device, terrain)
     T, W = cfg.traj_len, cfg.batch_worlds
     keep = {k: [] for k in ("body_q", "body_qd", "next_body_q", "next_body_qd", "controls", "gains")}
     n_done, n_drop, t0 = 0, 0, time.perf_counter()
@@ -214,13 +227,14 @@ def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
     next_states = R.generalized_state(data["next_body_q"], data["next_body_qd"], rb.axis)
     target_hard = R.state_to_prediction(states, next_states)
     K = cfg.k_copies
-    lab = Stepper((cfg.label_batch_worlds // K) * K, cfg.dt)
+    terrain = make_terrain(cfg)
+    lab = Stepper((cfg.label_batch_worlds // K) * K, cfg.dt, terrain)
     flat = {k: v.reshape(T * N, *v.shape[2:]) for k, v in data.items()}
     sd_base = torch.tensor([cfg.sigma_omega] * 3 + [cfg.sigma_v] * 3 + [cfg.sigma_rate] * 3, dtype=torch.float64)
     smooth, smooth_sd = smooth_labels(flat, states.reshape(T * N, -1), rb, lab, K, cfg.sigma_scales, sd_base, gen, log)
     single = None
     if cfg.single_sample:
-        single, _ = smooth_labels(flat, states.reshape(T * N, -1), rb, Stepper(cfg.label_batch_worlds, cfg.dt), 1,
+        single, _ = smooth_labels(flat, states.reshape(T * N, -1), rb, Stepper(cfg.label_batch_worlds, cfg.dt, terrain), 1,
                                   cfg.sigma_scales, sd_base, gen, log)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,6 +256,10 @@ def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
         g.attrs["slot_kind"] = json.dumps(cs.kind)
         g.attrs["wheel_offsets"], g.attrs["chassis_com"] = robot.wheel_offsets(traj.model), robot.body_com(traj.model)[0]
         g.attrs["total_trajectories"], g.attrs["total_transitions"] = N, N * T
+        if terrain is not None:
+            g.create_dataset("terrain_H", data=terrain.H)
+            g.attrs["terrain_origin"], g.attrs["terrain_cell"] = (terrain.x0, terrain.y0), terrain.cell
+            g.attrs["terrain_config"] = json.dumps(dataclasses.asdict(TR.TerrainConfig(seed=cfg.terrain_seed)))
     log(f"wrote {out_path}: {N} trajectories x {T} steps")
 
 

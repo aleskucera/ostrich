@@ -1,4 +1,4 @@
-"""Helhest Junior on flat ground: model, engine settings and NeRD-style contact slots.
+"""Helhest Junior on flat ground or a heightfield: model, engine settings and NeRD-style contact slots.
 
 Contact slots follow NeRD's fixed per-shape rule (NVlabs/neural-robot-dynamics,
 envs/fixed_contact_environment.py on the nerd_newton_dev branch), adapted to the
@@ -24,6 +24,7 @@ from ostrich.core.engine_config import (ComplianceConfig, ContactsConfig, Linear
                                         NewtonRaphsonConfig, WarmStartConfig)
 from ostrich.core.model_builder import OstrichModelBuilder  # noqa: E402
 from ostrich.optim.zeroth_order import fixed_iteration_config  # noqa: E402
+from terrain import add_to_builder as add_terrain  # noqa: E402
 
 BODIES = ("chassis", "left_wheel", "right_wheel", "rear_wheel")
 NUM_WHEELS = 3
@@ -31,13 +32,25 @@ WHEEL_DOFS = slice(6, 9)      # per-world dof indices of the three wheel joints
 WHEEL_AXIS = np.array([0.0, 1.0, 0.0])   # wheel joint axis in the chassis frame
 
 
-def build_model(num_worlds: int, k_p: float = 250.0):
-    """num_worlds replicas of the Helhest Junior above a ground plane."""
+def build_model(num_worlds: int, k_p: float = 250.0, terrain=None):
+    """num_worlds replicas of the Helhest Junior above a ground plane, or above a
+    terrain.Terrain heightfield shared by all worlds."""
     b = OstrichModelBuilder()
-    b.add_ground_plane()
+    if terrain is None:
+        b.add_ground_plane()
+    else:
+        add_terrain(b, terrain)
     create_helhest_junior_model(b, xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()), is_visible=False,
                                 control_mode="velocity", k_p=k_p, k_d=0.0)
     return b.finalize_replicated(num_worlds=num_worlds, gravity=-9.81)
+
+
+def collision_pipeline(model, triangle_pairs_per_world: int = 16384):
+    """Newton's default pipeline (explicit broad phase) with a triangle-pair budget that
+    scales with the world count. A robot on the 5 cm terrain grid needs ~6k pairs per
+    world; the default 1M total overflows (and drops contacts) above ~170 worlds."""
+    return newton.CollisionPipeline(model, broad_phase="explicit",
+                                    max_triangle_pairs=triangle_pairs_per_world * model.world_count)
 
 
 def engine_config() -> OstrichEngineConfig:

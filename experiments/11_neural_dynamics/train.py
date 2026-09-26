@@ -56,6 +56,15 @@ class TrainConfig:
     device: str = "cuda"
 
 
+def file_terrain(d, device="cpu"):
+    """The terrain of an HDF5 data group as representation.height_normal's dict, or None (flat)."""
+    if "terrain_H" not in d:
+        return None
+    return {"H": torch.tensor(d["terrain_H"][:], dtype=torch.float64, device=device),
+            "origin": torch.tensor(np.asarray(d.attrs["terrain_origin"]), dtype=torch.float64, device=device),
+            "cell": float(d.attrs["terrain_cell"])}
+
+
 def stack_history(x, history):
     """(T, N, dim) per-step inputs -> (T, N, history * dim): steps t-history+1 .. t, oldest
     first, each in its own base frame (NeRD's sequence input); the first step repeats before t = 0."""
@@ -74,7 +83,7 @@ def load(files, history=1):
             bq = torch.tensor(d["body_q"][:], dtype=torch.float64).flatten(0, 1)
             st = torch.tensor(d["states"][:]).flatten(0, 1)
             slot = (torch.tensor(attrs["slot_body"]), torch.tensor(attrs["slot_point0"]), torch.tensor(attrs["slot_thickness"]))
-            inp = R.model_inputs(st, *R.contact_features(bq, *slot),
+            inp = R.model_inputs(st, *R.contact_features(bq, *slot, file_terrain(d)),
                                  torch.tensor(d["controls"][:], dtype=torch.float64).flatten(0, 1),
                                  torch.tensor(d["gains"][:], dtype=torch.float64).flatten(0, 1))
             T, N = d["states"].shape[:2]
