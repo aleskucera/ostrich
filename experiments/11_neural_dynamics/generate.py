@@ -22,7 +22,9 @@ HDF5 (group "data", time-major (T, N, ...) like NeRD):
   body_q (T,N,4,7), body_qd (T,N,4,6), next_body_q, next_body_qd (raw, pre/post step)
   states, next_states (T,N,19) generalized; controls (T,N,3) wheel targets;
   gains (T,N,3); target_hard (T,N,19);
-  target_smooth (S,T,N,19), target_smooth_sd (S,T,N,19), one per noise scale.
+  target_smooth (S,T,N,19), target_smooth_sd (S,T,N,19), one per noise scale;
+  target_single (S,T,N,19): ONE noisy copy per transition (for training on
+  noisy samples, where the network does the averaging).
   attrs: the config (json), slot definition, sigma scales.
 
     PYTHONPATH=src python generate.py --out data/flat_dt0.02_train.h5 --num-trajectories 1024 --seed 0
@@ -55,6 +57,7 @@ class GenConfig:
     batch_worlds: int = 256          # trajectories simulated in parallel
     label_batch_worlds: int = 2048   # worlds per smoothing step (= samples x k_copies)
     k_copies: int = 32
+    single_sample: bool = True       # also store one noisy copy per transition (K = 1) per scale
     sigma_scales: tuple = (0.5, 1.0, 2.0)
     sigma_omega: float = 0.1         # rad/s, base angular velocity
     sigma_v: float = 0.1             # m/s, base COM velocity
@@ -143,9 +146,9 @@ class Stepper:
                 torch.tensor(self.b.body_qd.numpy(), dtype=torch.float64, device=dev).reshape(self.n, 4, 6))
 
 
-def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
+def simulate_trajectories(cfg: GenConfig, gen: torch.Generator, log=print):
+    """Phase 1. Returns (data dict of (T, N, ...) tensors, Robot, the trajectory Stepper)."""
     device = torch.device("cpu")      # bookkeeping on CPU; the simulator runs on warp's default device
-    gen = torch.Generator().manual_seed(cfg.seed)
     traj = Stepper(cfg.batch_worlds, cfg.dt)
     rb = Robot(traj.model, device)
     T, W = cfg.traj_len, cfg.batch_worlds
@@ -174,36 +177,51 @@ def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
         n_done += take
         n_drop += int((~ok).sum())
         log(f"  trajectories {n_done}/{cfg.num_trajectories} (dropped {n_drop}), {time.perf_counter() - t0:.0f}s")
-    data = {k: torch.cat(v, 1) for k, v in keep.items()}                         # (T, N, ...)
-    N = data["body_q"].shape[1]
-    states = R.generalized_state(data["body_q"], data["body_qd"], rb.axis)
-    next_states = R.generalized_state(data["next_body_q"], data["next_body_qd"], rb.axis)
-    target_hard = R.state_to_prediction(states, next_states)
+    return {k: torch.cat(v, 1) for k, v in keep.items()}, rb, traj
 
-    # ---- phase 2: smoothed labels ----
-    K = cfg.k_copies
-    per_batch = cfg.label_batch_worlds // K
-    lab = Stepper(per_batch * K, cfg.dt)
-    flat = {k: v.reshape(T * N, *v.shape[2:]) for k, v in data.items()}
-    s_flat = states.reshape(T * N, -1)
-    smooth = torch.zeros(len(cfg.sigma_scales), T * N, R.PRED_DIM, dtype=torch.float64)
+
+def smooth_labels(flat: dict, s_flat, rb: Robot, stepper: "Stepper", K: int, scales, sd_base, gen, log=print):
+    """Phase 2 for M transitions (flat dict of (M, ...) raw tensors, s_flat (M, 19) nominal states).
+    stepper must have a multiple of K worlds. Returns mean and sd (len(scales), M, PRED_DIM)."""
+    M = len(s_flat)
+    per_batch = stepper.n // K
+    smooth = torch.zeros(len(scales), M, R.PRED_DIM, dtype=torch.float64)
     smooth_sd = torch.zeros_like(smooth)
-    sd_base = torch.tensor([cfg.sigma_omega] * 3 + [cfg.sigma_v] * 3 + [cfg.sigma_rate] * 3, dtype=torch.float64)
     t1 = time.perf_counter()
-    for si, scale in enumerate(cfg.sigma_scales):
-        for i0 in range(0, T * N, per_batch):
-            i1 = min(i0 + per_batch, T * N)
+    for si, scale in enumerate(scales):
+        for i0 in range(0, M, per_batch):
+            i1 = min(i0 + per_batch, M)
             n = i1 - i0
             idx = torch.arange(i0, i1).repeat_interleave(K)
             idx = torch.cat([idx, idx[-1:].expand(per_batch * K - len(idx))])                 # pad the last chunk
             noise = torch.randn(len(idx), 9, generator=gen, dtype=torch.float64) * sd_base * scale
             bq, bqd = flat["body_q"][idx], flat["body_qd"][idx]
             bqd = R.perturb_body_velocities(bq, bqd, noise[:, 0:3], noise[:, 3:6], noise[:, 6:9], rb.axis, rb.com)
-            lab.set_gains(flat["gains"][idx].numpy())
-            nbq, nbqd = lab.step(bq, bqd, flat["controls"][idx])
+            stepper.set_gains(flat["gains"][idx].numpy())
+            nbq, nbqd = stepper.step(bq, bqd, flat["controls"][idx])
             pred = R.state_to_prediction(s_flat[idx], R.generalized_state(nbq, nbqd, rb.axis))[: n * K].reshape(n, K, -1)
-            smooth[si, i0:i1], smooth_sd[si, i0:i1] = pred.mean(1), pred.std(1)
+            smooth[si, i0:i1] = pred.mean(1)
+            smooth_sd[si, i0:i1] = pred.std(1) if K > 1 else 0.0
         log(f"  smoothed labels, scale {scale}: done, {time.perf_counter() - t1:.0f}s")
+    return smooth, smooth_sd
+
+
+def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
+    gen = torch.Generator().manual_seed(cfg.seed)
+    data, rb, traj = simulate_trajectories(cfg, gen, log)
+    T, N = data["body_q"].shape[:2]
+    states = R.generalized_state(data["body_q"], data["body_qd"], rb.axis)
+    next_states = R.generalized_state(data["next_body_q"], data["next_body_qd"], rb.axis)
+    target_hard = R.state_to_prediction(states, next_states)
+    K = cfg.k_copies
+    lab = Stepper((cfg.label_batch_worlds // K) * K, cfg.dt)
+    flat = {k: v.reshape(T * N, *v.shape[2:]) for k, v in data.items()}
+    sd_base = torch.tensor([cfg.sigma_omega] * 3 + [cfg.sigma_v] * 3 + [cfg.sigma_rate] * 3, dtype=torch.float64)
+    smooth, smooth_sd = smooth_labels(flat, states.reshape(T * N, -1), rb, lab, K, cfg.sigma_scales, sd_base, gen, log)
+    single = None
+    if cfg.single_sample:
+        single, _ = smooth_labels(flat, states.reshape(T * N, -1), rb, Stepper(cfg.label_batch_worlds, cfg.dt), 1,
+                                  cfg.sigma_scales, sd_base, gen, log)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cs = robot.contact_slots(traj.model)
@@ -216,6 +234,8 @@ def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
         g.create_dataset("target_hard", data=target_hard.numpy())
         g.create_dataset("target_smooth", data=smooth.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
         g.create_dataset("target_smooth_sd", data=smooth_sd.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
+        if single is not None:
+            g.create_dataset("target_single", data=single.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
         g.attrs["config"] = json.dumps(dataclasses.asdict(cfg))
         g.attrs["sigma_scales"] = np.array(cfg.sigma_scales)
         g.attrs["slot_body"], g.attrs["slot_point0"], g.attrs["slot_thickness"] = cs.body, cs.point0, cs.thickness
@@ -229,6 +249,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     for fld in dataclasses.fields(GenConfig):
+        if isinstance(fld.default, bool):
+            continue
         if fld.type in (int, float) or isinstance(fld.default, (int, float)):
             ap.add_argument("--" + fld.name.replace("_", "-"), type=type(fld.default), default=fld.default)
     ap.add_argument("--sigma-scales", type=float, nargs="+", default=list(GenConfig.sigma_scales))
