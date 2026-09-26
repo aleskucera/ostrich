@@ -51,11 +51,20 @@ class TrainConfig:
     lr_end: float = 1e-4
     grad_norm: float = 1.0
     eval_every: int = 1000
+    history: int = 1              # input = the per-step inputs of the last `history` steps
     seed: int = 0
     device: str = "cuda"
 
 
-def load(files):
+def stack_history(x, history):
+    """(T, N, dim) per-step inputs -> (T, N, history * dim): steps t-history+1 .. t, oldest
+    first, each in its own base frame (NeRD's sequence input); the first step repeats before t = 0."""
+    T = x.shape[0]
+    lags = [x[torch.clamp(torch.arange(T) - j, min=0)] for j in range(history - 1, -1, -1)]
+    return torch.cat(lags, -1)
+
+
+def load(files, history=1):
     """All transitions of the given HDF5 files: inputs (dict of float32), labels, noise info."""
     inputs, labels, attrs = {k: [] for k in INPUT_KEYS}, {}, None
     for f in files:
@@ -68,8 +77,9 @@ def load(files):
             inp = R.model_inputs(st, *R.contact_features(bq, *slot),
                                  torch.tensor(d["controls"][:], dtype=torch.float64).flatten(0, 1),
                                  torch.tensor(d["gains"][:], dtype=torch.float64).flatten(0, 1))
+            T, N = d["states"].shape[:2]
             for k in INPUT_KEYS:
-                inputs[k].append(inp[k].float())
+                inputs[k].append(stack_history(inp[k].float().reshape(T, N, -1), history).flatten(0, 1))
             scales = list(np.asarray(attrs["sigma_scales"]).tolist())
             new = {"hard": torch.tensor(d["target_hard"][:]).flatten(0, 1)}
             for si, s in enumerate(scales):
@@ -100,8 +110,8 @@ def evaluate(model, inputs, labels, scales, k_copies, sd_hard, batch=8192):
 def train(cfg: TrainConfig, log=print):
     torch.manual_seed(cfg.seed)
     dev = torch.device(cfg.device)
-    tr_in, tr_lab, scales, k_copies = load(cfg.train_files)
-    te_in, te_lab, _, _ = load([cfg.test_file])
+    tr_in, tr_lab, scales, k_copies = load(cfg.train_files, cfg.history)
+    te_in, te_lab, _, _ = load([cfg.test_file], cfg.history)
     key = "hard" if cfg.target == "hard" else f"{cfg.target}_{cfg.scale}"
     y = tr_lab[key]
     n_all = len(y)
