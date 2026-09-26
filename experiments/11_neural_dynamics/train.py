@@ -52,8 +52,17 @@ class TrainConfig:
     grad_norm: float = 1.0
     eval_every: int = 1000
     history: int = 1              # input = the per-step inputs of the last `history` steps
+    encoder: str = "512,256,128"  # MLP layer sizes (NeRD Ant mlp.yaml)
+    head: str = "64"
     seed: int = 0
     device: str = "cuda"
+
+
+def layer_sizes(cfg):
+    """(encoder_sizes, head_sizes) from a TrainConfig or its dict."""
+    get = cfg.get if isinstance(cfg, dict) else lambda k, default: getattr(cfg, k)
+    return (tuple(int(x) for x in get("encoder", "512,256,128").split(",")),
+            tuple(int(x) for x in get("head", "64").split(",")))
 
 
 def file_terrain(d, device="cpu"):
@@ -134,7 +143,7 @@ def train(cfg: TrainConfig, log=print):
     te_lab = {k: v.to(dev) for k, v in te_lab.items()}
     sd_hard = te_lab["hard"].std(0).clamp(min=1e-8)
 
-    model = NeRDMLP({k: v.shape[-1] for k, v in tr_in.items()}, INPUT_KEYS, R.PRED_DIM, device=dev)
+    model = NeRDMLP({k: v.shape[-1] for k, v in tr_in.items()}, INPUT_KEYS, R.PRED_DIM, *layer_sizes(cfg), device=dev)
     for k in INPUT_KEYS:                                    # statistics from the training set
         model.input_rms[k].update(tr_in[k])
     model.output_rms.update(y)

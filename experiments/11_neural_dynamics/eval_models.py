@@ -26,11 +26,11 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import representation as R  # noqa: E402
 from nerd_port import NeRDMLP  # noqa: E402
-from train import GROUPS, INPUT_KEYS, file_terrain, load  # noqa: E402
+from train import GROUPS, INPUT_KEYS, file_terrain, layer_sizes, load  # noqa: E402
 
 
 def load_model(ck, dims, dev):
-    m = NeRDMLP(dims, INPUT_KEYS, R.PRED_DIM, device=dev)
+    m = NeRDMLP(dims, INPUT_KEYS, R.PRED_DIM, *layer_sizes(ck["config"]), device=dev)
     m.load_state_dict(ck["model"])
     for k, v in ck["rms"]["input"].items():
         m.input_rms[k].load_state_dict(v)
