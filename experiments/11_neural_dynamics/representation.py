@@ -86,8 +86,8 @@ def height_normal(terrain, x, y):
     H, cell = terrain["H"], terrain["cell"]
     nrow, ncol = H.shape
     gx, gy = (x - terrain["origin"][0]) / cell, (y - terrain["origin"][1]) / cell
-    c = torch.clamp(torch.floor(gx), 0, ncol - 2).long()
-    r = torch.clamp(torch.floor(gy), 0, nrow - 2).long()
+    c = torch.clamp(torch.floor(torch.nan_to_num(gx)), 0, ncol - 2).long()   # non-finite (diverged) points: any valid cell
+    r = torch.clamp(torch.floor(torch.nan_to_num(gy)), 0, nrow - 2).long()
     u, v = gx - c, gy - r
     h00, h10, h01, h11 = H[r, c], H[r, c + 1], H[r + 1, c], H[r + 1, c + 1]
     lower = u >= v                                     # tri 0 (p00, p10, p11), else tri 1 (p00, p11, p01)
