@@ -102,3 +102,8 @@ def contact_slots(model) -> ContactSlots:
 def body_com(model) -> np.ndarray:
     """(bodies_per_world, 3) centre of mass in each body's frame."""
     return model.body_com.numpy()[: model.body_count // model.world_count].astype(np.float64)
+
+
+def wheel_offsets(model) -> np.ndarray:
+    """(3, 3) wheel joint positions in the chassis frame (joints 1..3 of a world)."""
+    return model.joint_X_p.numpy()[1:1 + NUM_WHEELS, :3].astype(np.float64)

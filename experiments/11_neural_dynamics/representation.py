@@ -156,3 +156,55 @@ def model_inputs(state, point1, normal, depth, mask, controls, gains):
             "contact_depths": depth * mask.to(state.dtype),
             "controls": torch.cat([controls, gains], -1),
             "gravity_dir": g}
+
+
+# ---------------- generalized state -> raw bodies ----------------
+def axis_angle_quat(axis, angle):
+    """(3,) axis, (...) angle -> (..., 4)."""
+    half = 0.5 * angle.unsqueeze(-1)
+    return torch.cat([torch.sin(half) * axis, torch.cos(half)], -1)
+
+
+def bodies_from_generalized(state, wheel_offsets, wheel_axis, chassis_com):
+    """Inverse of generalized_state for a joint-consistent robot.
+
+    wheel_offsets (3, 3): wheel joint positions in the chassis frame.
+    chassis_com (3,): the chassis COM in its frame. Wheels have their COM at
+    their origin. Wheel velocity = the chassis rigid-body field at the wheel,
+    plus the spin about the axle.
+    Returns body_q (..., 4, 7), body_qd (..., 4, 6).
+    """
+    p, qc = state[..., :3], state[..., 3:7]
+    w, v_com = state[..., 10:13], state[..., 13:16]
+    angle, rate = state[..., 7:10], state[..., 16:19]
+    qs = qc.unsqueeze(-2)
+    p_w = p.unsqueeze(-2) + quat_rotate(qs, wheel_offsets)                     # (..., 3, 3)
+    q_w = quat_mul(qs.expand(*angle.shape, 4), axis_angle_quat(wheel_axis, angle))
+    c = p + quat_rotate(qc, chassis_com)
+    v_w = v_com.unsqueeze(-2) + torch.cross(w.unsqueeze(-2).expand_as(p_w), p_w - c.unsqueeze(-2), dim=-1)
+    w_w = w.unsqueeze(-2) + quat_rotate(qs, wheel_axis * rate.unsqueeze(-1))
+    body_q = torch.cat([torch.cat([p, qc], -1).unsqueeze(-2), torch.cat([p_w, q_w], -1)], -2)
+    body_qd = torch.cat([torch.cat([v_com, w], -1).unsqueeze(-2), torch.cat([v_w, w_w], -1)], -2)
+    return body_q, body_qd
+
+
+def perturb_body_velocities(body_q, body_qd, d_omega, d_v, d_rate, wheel_axis, chassis_com):
+    """Add a joint-consistent velocity perturbation to RAW body states.
+
+    The chassis gets d_v (COM) and d_omega (world); every wheel gets the same
+    rigid-body change at its own position, plus d_rate spin about its axle.
+    With zero noise this returns body_qd unchanged, including any joint drift
+    the simulator carries.
+    body_q (..., 4, 7), body_qd (..., 4, 6); d_omega, d_v (..., 3); d_rate (..., 3).
+    """
+    qc = body_q[..., 0, 3:]
+    c = body_q[..., 0, :3] + quat_rotate(qc, chassis_com)
+    r = body_q[..., 1:, :3] - c.unsqueeze(-2)
+    dv_w = d_v.unsqueeze(-2) + torch.cross(d_omega.unsqueeze(-2).expand_as(r), r, dim=-1)
+    dw_w = d_omega.unsqueeze(-2) + quat_rotate(qc.unsqueeze(-2), wheel_axis * d_rate.unsqueeze(-1))
+    out = body_qd.clone()
+    out[..., 0, :3] += d_v
+    out[..., 0, 3:] += d_omega
+    out[..., 1:, :3] += dv_w
+    out[..., 1:, 3:] += dw_w
+    return out

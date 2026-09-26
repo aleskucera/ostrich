@@ -113,3 +113,39 @@ def test_inputs_and_targets_invariant_to_horizontal_motion(sim_states):
     for k in a_in:
         assert torch.allclose(a_in[k], b_in[k], atol=1e-5), k
     assert torch.allclose(a_t, b_t, atol=1e-5)
+
+
+def test_bodies_from_generalized_round_trip(sim_states):
+    """Exact algebraic round trip; on real Ostrich states the only difference is the
+    simulator's own joint drift (wheel angular velocity across the axle), which a
+    generalized state cannot represent."""
+    model, out = sim_states
+    axis = torch.tensor(robot.WHEEL_AXIS)
+    offs, com = torch.tensor(robot.wheel_offsets(model)), torch.tensor(robot.body_com(model)[0])
+    gen = torch.Generator().manual_seed(1)
+    st = random_state(64, gen)
+    back = R.generalized_state(*R.bodies_from_generalized(st, offs, axis, com), axis)
+    assert (R.wrap_pi(back - st)[:, 7:10]).abs().max() < 1e-12
+    assert (back[:, [*range(0, 7), *range(10, 19)]] - st[:, [*range(0, 7), *range(10, 19)]]).abs().max() < 1e-12
+    for bq, bqd, _, _ in out[25::7]:
+        bq, bqd = torch.tensor(bq)[None], torch.tensor(bqd)[None]
+        bq2, bqd2 = R.bodies_from_generalized(R.generalized_state(bq, bqd, axis), offs, axis, com)
+        drift = R.quat_rotate_inv(bq[0, 0, 3:], bqd[0, 1:, 3:] - bqd[0, 0, 3:])[:, [0, 2]].abs().max()
+        assert torch.allclose(bq2[..., :3], bq[..., :3], atol=2e-4)
+        assert (bqd2 - bqd)[..., 3:].abs().max() <= drift + 1e-6
+        assert (bqd2 - bqd)[..., :3].abs().max() < 3e-2      # wheel linear joint drift, ~1e-2 m/s while driving
+
+
+def test_velocity_perturbation(sim_states):
+    """Zero noise leaves raw states untouched; any noise shows up exactly in the generalized velocities."""
+    model, out = sim_states
+    axis, com = torch.tensor(robot.WHEEL_AXIS), torch.tensor(robot.body_com(model)[0])
+    bq, bqd = torch.tensor(out[45][0])[None], torch.tensor(out[45][1])[None]
+    z = torch.zeros(1, 3)
+    assert torch.equal(R.perturb_body_velocities(bq, bqd, z, z, z, axis, com), bqd)
+    dw, dv, dr = torch.tensor([[0.1, -0.2, 0.3]]), torch.tensor([[0.5, 0.1, -0.2]]), torch.tensor([[1.0, -2.0, 0.5]])
+    s0 = R.generalized_state(bq, bqd, axis)
+    s1 = R.generalized_state(bq, R.perturb_body_velocities(bq, bqd, dw, dv, dr, axis, com), axis)
+    assert torch.allclose(s1[:, 10:13] - s0[:, 10:13], dw, atol=1e-9)
+    assert torch.allclose(s1[:, 13:16] - s0[:, 13:16], dv, atol=1e-9)
+    assert torch.allclose(s1[:, 16:19] - s0[:, 16:19], dr, atol=1e-6)
