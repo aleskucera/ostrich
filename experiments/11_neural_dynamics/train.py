@@ -92,8 +92,9 @@ def load(files, history=1):
             scales = list(np.asarray(attrs["sigma_scales"]).tolist())
             new = {"hard": torch.tensor(d["target_hard"][:]).flatten(0, 1)}
             for si, s in enumerate(scales):
-                new[f"smooth_{s}"] = torch.tensor(d["target_smooth"][si]).flatten(0, 1)
-                new[f"smooth_sd_{s}"] = torch.tensor(d["target_smooth_sd"][si]).flatten(0, 1)
+                if "target_smooth" in d:
+                    new[f"smooth_{s}"] = torch.tensor(d["target_smooth"][si]).flatten(0, 1)
+                    new[f"smooth_sd_{s}"] = torch.tensor(d["target_smooth_sd"][si]).flatten(0, 1)
                 if "target_single" in d:
                     new[f"single_{s}"] = torch.tensor(d["target_single"][si]).flatten(0, 1)
             for k, v in new.items():
@@ -119,8 +120,8 @@ def evaluate(model, inputs, labels, scales, k_copies, sd_hard, batch=8192):
 def train(cfg: TrainConfig, log=print):
     torch.manual_seed(cfg.seed)
     dev = torch.device(cfg.device)
-    tr_in, tr_lab, scales, k_copies = load(cfg.train_files, cfg.history)
-    te_in, te_lab, _, _ = load([cfg.test_file], cfg.history)
+    tr_in, tr_lab, _, _ = load(cfg.train_files, cfg.history)
+    te_in, te_lab, scales, k_copies = load([cfg.test_file], cfg.history)      # the test labels' K sets the MC floor
     key = "hard" if cfg.target == "hard" else f"{cfg.target}_{cfg.scale}"
     y = tr_lab[key]
     n_all = len(y)

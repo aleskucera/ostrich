@@ -226,12 +226,14 @@ def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
     states = R.generalized_state(data["body_q"], data["body_qd"], rb.axis)
     next_states = R.generalized_state(data["next_body_q"], data["next_body_qd"], rb.axis)
     target_hard = R.state_to_prediction(states, next_states)
-    K = cfg.k_copies
+    K = cfg.k_copies                 # 0: hard labels only (plus the single noisy copy)
     terrain = make_terrain(cfg)
-    lab = Stepper((cfg.label_batch_worlds // K) * K, cfg.dt, terrain)
     flat = {k: v.reshape(T * N, *v.shape[2:]) for k, v in data.items()}
     sd_base = torch.tensor([cfg.sigma_omega] * 3 + [cfg.sigma_v] * 3 + [cfg.sigma_rate] * 3, dtype=torch.float64)
-    smooth, smooth_sd = smooth_labels(flat, states.reshape(T * N, -1), rb, lab, K, cfg.sigma_scales, sd_base, gen, log)
+    smooth = None
+    if K > 0:
+        lab = Stepper((cfg.label_batch_worlds // K) * K, cfg.dt, terrain)
+        smooth, smooth_sd = smooth_labels(flat, states.reshape(T * N, -1), rb, lab, K, cfg.sigma_scales, sd_base, gen, log)
     single = None
     if cfg.single_sample:
         single, _ = smooth_labels(flat, states.reshape(T * N, -1), rb, Stepper(cfg.label_batch_worlds, cfg.dt, terrain), 1,
@@ -246,8 +248,9 @@ def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
         g.create_dataset("states", data=states.numpy())
         g.create_dataset("next_states", data=next_states.numpy())
         g.create_dataset("target_hard", data=target_hard.numpy())
-        g.create_dataset("target_smooth", data=smooth.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
-        g.create_dataset("target_smooth_sd", data=smooth_sd.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
+        if smooth is not None:
+            g.create_dataset("target_smooth", data=smooth.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
+            g.create_dataset("target_smooth_sd", data=smooth_sd.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
         if single is not None:
             g.create_dataset("target_single", data=single.reshape(len(cfg.sigma_scales), T, N, -1).numpy())
         g.attrs["config"] = json.dumps(dataclasses.asdict(cfg))
