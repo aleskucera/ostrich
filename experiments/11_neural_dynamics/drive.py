@@ -1,0 +1,126 @@
+"""Drive the learned Helhest Junior simulator with the keyboard in Newton's GL viewer.
+
+    I / K   forward / backward        J / L   turn left / right
+    U       (compare mode) put the network robot back onto the Ostrich robot
+    SPACE   pause (viewer)
+
+The scene is the training setup: the robot built as in robot.build_model
+(velocity drive, gain --k-p, no damping) on the ground plane or on a
+terrain.generate() heightfield, stepped at dt = 0.02 s. With --compare, world 0
+is Ostrich and world 1 the network, both receiving the same wheel commands;
+every second the console prints how far apart they are.
+
+    ostrich-gl env PYTHONPATH=src python experiments/11_neural_dynamics/drive.py \\
+        --checkpoint experiments/11_neural_dynamics/models/budget_hard_B4000000_s0.pt --compare
+"""
+import argparse
+import os
+import pathlib
+import sys
+
+import numpy as np
+import torch
+import warp as wp
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import representation as R  # noqa: E402
+import robot  # noqa: E402
+import terrain as TR  # noqa: E402
+from neural_engine import NeuralEngineConfig  # noqa: E402
+from examples.helhest_junior.common import create_helhest_junior_model  # noqa: E402
+from ostrich import InteractiveSimulator, LoggingConfig, RenderingConfig, SimulationConfig  # noqa: E402
+
+os.environ.setdefault("PYOPENGL_PLATFORM", "glx")
+DT = 0.02
+
+
+class DriveSimulator(InteractiveSimulator):
+    def __init__(self, args, terrain):
+        self.args, self.terrain = args, terrain
+        self.num_worlds = 2 if args.compare else 1
+        super().__init__(
+            SimulationConfig(duration_seconds=args.duration, target_timestep_seconds=DT, num_worlds=self.num_worlds,
+                             use_cuda_graph=False),
+            RenderingConfig(vis_type="gl", target_fps=25, real_time=True, start_paused=False),
+            NeuralEngineConfig(checkpoint=args.checkpoint, compare=args.compare, terrain=terrain, dt=DT),
+            LoggingConfig(),
+        )
+        # side by side on flat ground; on terrain both robots share the same ground, so overlay them
+        self.viewer.set_world_offsets((0.0, 3.0 if (args.compare and terrain is None) else 0.0, 0.0))
+        self.dofs = self.model.joint_dof_count // self.num_worlds
+        self._cmd = np.zeros(3, np.float32)
+        self._segments = 0
+
+    def build_model(self):
+        z0 = 0.5
+        if self.terrain is None:
+            self.builder.add_ground_plane()
+        else:
+            TR.add_to_builder(self.builder, self.terrain)
+            z, _ = R.height_normal(self.terrain.tensors(), torch.zeros(()), torch.zeros(()))
+            z0 += float(z)
+        create_helhest_junior_model(self.builder, xform=wp.transform(wp.vec3(0.0, 0.0, z0), wp.quat_identity()),
+                                    is_visible=True, control_mode="velocity", k_p=self.args.k_p, k_d=0.0)
+        return self.builder.finalize_replicated(num_worlds=self.num_worlds, gravity=-9.81)
+
+    def _update_input(self):
+        """I/J/K/L as in examples/helhest_junior/control.py, rate-limited."""
+        left = right = 0.0
+        v = self.viewer
+        if v.is_key_down("i"):
+            left += self.args.speed; right += self.args.speed
+        if v.is_key_down("k"):
+            left -= self.args.speed; right -= self.args.speed
+        if v.is_key_down("j"):
+            left -= self.args.turn; right += self.args.turn
+        if v.is_key_down("l"):
+            left += self.args.turn; right -= self.args.turn
+        target = np.array([left, right, (left + right) / 2], np.float32)
+        seg_dt = self.steps_per_segment * self.clock.dt
+        limit = np.where(np.abs(target) >= np.abs(self._cmd), 10.0, 20.0) * seg_dt       # rad/s^2 up / down
+        self._cmd = (self._cmd + np.clip(target - self._cmd, -limit, limit)).astype(np.float32)
+        if self.args.compare and v.is_key_down("u"):
+            self._resync()
+
+    def _resync(self):
+        """Copy the Ostrich robot's state (world 0) onto the network robot (world 1)."""
+        for arr in (self.current_state.body_q, self.current_state.body_qd):
+            x = arr.numpy()
+            x[4:8] = x[0:4]
+            arr.assign(x)
+
+    def control_policy(self, current_state):
+        tv = np.zeros((self.num_worlds, self.dofs), np.float32)
+        tv[:, robot.WHEEL_DOFS] = self._cmd
+        self.control.joint_target_vel.assign(tv.reshape(-1))
+
+    def _run_simulation_segment(self, segment_num):
+        self._update_input()
+        super()._run_simulation_segment(segment_num)
+        self._segments += 1
+        if self.args.compare and self._segments % 25 == 0:
+            q = self.current_state.body_q.numpy()
+            d = np.linalg.norm(q[4, :3] - q[0, :3])
+            yaw = [np.arctan2(2 * (b[6] * b[5] + b[3] * b[4]), 1 - 2 * (b[4] ** 2 + b[5] ** 2)) for b in (q[0], q[4])]
+            dyaw = np.degrees((yaw[1] - yaw[0] + np.pi) % (2 * np.pi) - np.pi)
+            print(f"t = {self.clock.time:6.1f} s  cmd {self._cmd.round(1)}  network - Ostrich: "
+                  f"position {d:.2f} m, heading {dyaw:+.1f} deg", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--compare", action="store_true", help="Ostrich (world 0) next to the network (world 1)")
+    ap.add_argument("--terrain-seed", type=int, default=-1, help="-1: flat ground")
+    ap.add_argument("--k-p", type=float, default=250.0, help="wheel drive gain (training range 100-1000)")
+    ap.add_argument("--speed", type=float, default=5.0, help="wheel target for I/K [rad/s]")
+    ap.add_argument("--turn", type=float, default=3.0, help="differential wheel target for J/L [rad/s]")
+    ap.add_argument("--duration", type=float, default=600.0)
+    a = ap.parse_args()
+    terrain = None if a.terrain_seed < 0 else TR.generate(TR.TerrainConfig(seed=a.terrain_seed))
+    DriveSimulator(a, terrain).run()
+
+
+if __name__ == "__main__":
+    main()
