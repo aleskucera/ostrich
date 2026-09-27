@@ -1,7 +1,8 @@
 """Generate NeRD-style datasets for the Helhest Junior on flat ground or on a shared
 heightfield terrain (--terrain-seed), with hard and smoothed one-step targets.
 
-Phase 1 (trajectories, NeRD generate/trajectory_sampler.py):
+Phase 1 (trajectories, NeRD generate/trajectory_sampler.py; --command-mode drive and
+--settle-steps give keyboard-like driving that starts after the robot has landed):
   - Random initial states: x, y, yaw uniform; small roll and pitch; a
     clearance above the ground (small drops); random base and wheel
     velocities.
@@ -73,6 +74,14 @@ class GenConfig:
     ang_vel_max: float = 1.0
     wheel_rate_max: float = 8.0
     terrain_seed: int = -1           # -1: flat ground; else terrain.generate(TerrainConfig(seed=...))
+    # wheel commands: "iid" = a fresh uniform target every step (NeRD); "drive" = keyboard-like
+    command_mode: str = "iid"
+    settle_steps: int = 0            # unrecorded zero-command steps before recording (the robot lands)
+    hold_range: tuple = (0.5, 3.0)   # drive: seconds a (forward, turn) command is held
+    forward_max: float = 8.0         # drive: rad/s
+    turn_max: float = 5.0            # drive: rad/s, differential
+    accel_range: tuple = (5.0, 40.0) # drive: wheel ramp limit per trajectory, rad/s^2 (drive.py: 10)
+    p_random_wheels: float = 0.2     # drive: share of segments with independent uniform wheel targets
     seed: int = 0
 
 
@@ -154,6 +163,50 @@ class Stepper:
                 torch.tensor(self.b.body_qd.numpy(), dtype=torch.float64, device=dev).reshape(self.n, 4, 6))
 
 
+class DriveCommands:
+    """Keyboard-like wheel targets for W trajectories: a (forward f, turn t) command, held
+    for a random time, becomes wheel targets (f - t, f + t, f) as in drive.py (left, right,
+    rear), then ramps there at a per-trajectory rate limit (decelerating twice as fast, as
+    in drive.py). Segments draw straight runs, turns in place, stops, mixed commands, or
+    (p_random_wheels) independent uniform wheel targets."""
+
+    def __init__(self, cfg: GenConfig, W: int, gen: torch.Generator):
+        self.cfg, self.W, self.gen = cfg, W, gen
+        self.cmd = torch.zeros(W, 3, dtype=torch.float64)
+        self.target = torch.zeros(W, 3, dtype=torch.float64)
+        self.left = torch.zeros(W, dtype=torch.long)
+        lo, hi = cfg.accel_range
+        self.accel = lo + (hi - lo) * self._u(W)
+
+    def _u(self, *shape):
+        return torch.rand(*shape, generator=self.gen, dtype=torch.float64)
+
+    def _resample(self, idx):
+        c, n = self.cfg, len(idx)
+        f = (2 * self._u(n) - 1) * c.forward_max
+        t = (2 * self._u(n) - 1) * c.turn_max
+        kind = self._u(n)                      # 0.25 straight, 0.15 turn in place, 0.1 stop, rest mixed
+        t = torch.where(kind < 0.25, torch.zeros_like(t), t)
+        f = torch.where((kind >= 0.25) & (kind < 0.5), torch.zeros_like(f), f)
+        t = torch.where((kind >= 0.4) & (kind < 0.5), torch.zeros_like(t), t)
+        target = torch.stack([f - t, f + t, f], -1)
+        rand = self._u(n) < c.p_random_wheels
+        target[rand] = (2 * self._u(int(rand.sum()), 3) - 1) * c.target_vel_max
+        self.target[idx] = target.clamp(-c.target_vel_max, c.target_vel_max)
+        h0, h1 = c.hold_range
+        self.left[idx] = torch.round((h0 + (h1 - h0) * self._u(n)) / c.dt).long().clamp(min=1)
+
+    def step(self):
+        due = torch.nonzero(self.left <= 0).flatten()
+        if len(due):
+            self._resample(due)
+        self.left -= 1
+        up = self.target.abs() >= self.cmd.abs()
+        limit = (self.accel * self.cfg.dt).unsqueeze(-1) * torch.where(up, 1.0, 2.0)
+        self.cmd = self.cmd + (self.target - self.cmd).clamp(-limit, limit)
+        return self.cmd.clone()
+
+
 def make_terrain(cfg: GenConfig):
     return None if cfg.terrain_seed < 0 else TR.generate(TR.TerrainConfig(seed=cfg.terrain_seed))
 
@@ -172,9 +225,15 @@ def simulate_trajectories(cfg: GenConfig, gen: torch.Generator, log=print):
         lo, hi = np.log(cfg.gain_range[0]), np.log(cfg.gain_range[1])
         gains = torch.exp(lo + (hi - lo) * torch.rand(W, 1, generator=gen, dtype=torch.float64)).expand(W, 3).clone()
         traj.set_gains(gains.numpy())
+        for _ in range(cfg.settle_steps):
+            bq, bqd = traj.step(bq, bqd, torch.zeros(W, 3, dtype=torch.float64))
+        commands = DriveCommands(cfg, W, gen) if cfg.command_mode == "drive" else None
         rec = {k: [] for k in keep}
         for t in range(T):
-            u = (2 * torch.rand(W, 3, generator=gen, dtype=torch.float64) - 1) * cfg.target_vel_max
+            if commands is None:
+                u = (2 * torch.rand(W, 3, generator=gen, dtype=torch.float64) - 1) * cfg.target_vel_max
+            else:
+                u = commands.step()
             nbq, nbqd = traj.step(bq, bqd, u)
             for k, v in zip(rec, (bq, bqd, nbq, nbqd, u, gains)):
                 rec[k].append(v)
@@ -275,10 +334,12 @@ if __name__ == "__main__":
         if fld.type in (int, float) or isinstance(fld.default, (int, float)):
             ap.add_argument("--" + fld.name.replace("_", "-"), type=type(fld.default), default=fld.default)
     ap.add_argument("--sigma-scales", type=float, nargs="+", default=list(GenConfig.sigma_scales))
+    ap.add_argument("--command-mode", choices=["iid", "drive"], default=GenConfig.command_mode)
+    ap.add_argument("--no-single", action="store_true", help="skip the single-noisy-copy labels")
     ap.add_argument("--cpu", action="store_true")
     a = ap.parse_args()
     if a.cpu:
         wp.set_device("cpu")
     cfg = GenConfig(**{k: getattr(a, k) for k in (f.name for f in dataclasses.fields(GenConfig)) if hasattr(a, k)})
-    cfg = dataclasses.replace(cfg, sigma_scales=tuple(a.sigma_scales))
+    cfg = dataclasses.replace(cfg, sigma_scales=tuple(a.sigma_scales), single_sample=not a.no_single)
     generate(cfg, pathlib.Path(a.out))

@@ -45,7 +45,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--k", type=int, default=256)
+    ap.add_argument("--k", type=int, default=256, help="copies per smoothed step; 0 = hard references only")
     ap.add_argument("--worlds", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
@@ -67,8 +67,8 @@ def main():
     t0 = time.perf_counter()
     res["hard"] = rollout(states[0], controls, gains, rb, G.Stepper(N, cfg["dt"], terrain), 1, 0.0, sd_base, gen).numpy()
     print(f"hard: {time.perf_counter() - t0:.0f}s", flush=True)
-    stepper = G.Stepper((a.worlds // a.k) * a.k, cfg["dt"], terrain)
-    for s in cfg["sigma_scales"]:
+    stepper = G.Stepper((a.worlds // a.k) * a.k, cfg["dt"], terrain) if a.k > 0 else None
+    for s in (cfg["sigma_scales"] if a.k > 0 else []):                  # --k 0: hard references only
         res[f"smooth_{s}"] = rollout(states[0], controls, gains, rb, stepper, a.k, s, sd_base, gen).numpy()
         print(f"smooth {s}: {time.perf_counter() - t0:.0f}s", flush=True)
     pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)

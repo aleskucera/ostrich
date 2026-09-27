@@ -116,11 +116,11 @@ def load(files, history=1):
 def evaluate(model, inputs, labels, scales, k_copies, sd_hard, batch=8192):
     pred = torch.cat([model({k: v[i:i + batch] for k, v in inputs.items()}) for i in range(0, len(labels["hard"]), batch)])
     out = {}
-    refs = ["hard"] + [f"smooth_{s}" for s in scales]
+    refs = ["hard"] + [f"smooth_{s}" for s in scales if f"smooth_{s}" in labels]     # hard-only test sets
     for ref in refs:
         e = ((pred - labels[ref]) / sd_hard).square().mean(0)
         out[ref] = {g: float(e[sl].mean()) for g, sl in GROUPS.items()} | {"all": float(e.mean())}
-    for s in scales:
+    for s in (s for s in scales if f"smooth_{s}" in labels):
         floor = ((labels[f"smooth_sd_{s}"].square() / k_copies) / sd_hard.square()).mean(0)
         out[f"mc_floor_{s}"] = {g: float(floor[sl].mean()) for g, sl in GROUPS.items()} | {"all": float(floor.mean())}
     return out

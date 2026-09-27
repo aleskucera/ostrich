@@ -42,7 +42,7 @@ def load_model(ck, dims, dev):
 def one_step(model, inputs, labels, scales, k_copies):
     pred = model(inputs)
     out = {}
-    for ref in ["hard"] + [f"smooth_{s}" for s in scales]:
+    for ref in ["hard"] + [f"smooth_{s}" for s in scales if f"smooth_{s}" in labels]:
         var = labels[ref].var(0).clamp(min=1e-12)
         e = (pred - labels[ref]).square().mean(0) / var
         if ref != "hard":
@@ -111,7 +111,8 @@ def main():
     refs = {k: torch.tensor(v, device=dev) for k, v in np.load(a.refs).items() if k not in ("dt", "k")}
 
     res = {"reference_gaps": {f"{x}_vs_{y}": state_errors(refs[x], refs[y])
-                              for x, y in [("hard", "hard_data")] + [("hard", f"smooth_{s}") for s in scales]},
+                              for x, y in [("hard", "hard_data")] + [("hard", f"smooth_{s}") for s in scales]
+                              if y in refs},
            "runs": {}}
     for p in sorted(pathlib.Path(a.grid).glob("*/model.pt")):
         ck = torch.load(p, map_location=dev)
