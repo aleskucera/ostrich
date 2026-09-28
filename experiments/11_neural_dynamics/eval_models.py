@@ -35,7 +35,7 @@ def load_model(ck, dims, dev):
     for k, v in ck["rms"]["input"].items():
         m.input_rms[k].load_state_dict(v)
     m.output_rms.load_state_dict(ck["rms"]["output"])
-    return m.eval()
+    return m.float().eval()                      # trained in float32, whatever the default dtype
 
 
 @torch.no_grad()

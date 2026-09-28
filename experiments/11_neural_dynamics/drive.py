@@ -1,17 +1,22 @@
-"""Drive the learned Helhest Junior simulator with the keyboard in Newton's GL viewer.
+"""Drive Ostrich and learned Helhest Junior simulators side by side with the keyboard,
+in Newton's GL viewer.
 
     I / K   forward / backward        J / L   turn left / right
-    U       (compare mode) put the network robot back onto the Ostrich robot
+    U       put every network robot back onto the Ostrich robot
+    R       restart everyone from the start pose
     SPACE   pause (viewer)
 
-The scene is the training setup: the robot built as in robot.build_model
-(velocity drive, gain --k-p, no damping) on the ground plane or on a
-terrain.generate() heightfield, stepped at dt = 0.02 s. With --compare, world 0
-is Ostrich and world 1 the network, both receiving the same wheel commands;
-every second the console prints how far apart they are.
+Every lane gets the same wheel commands. Lane 0 is Ostrich (unless --no-ostrich),
+then one lane per network, 3.5 m apart along +y (on terrain the robots are drawn on
+top of each other, since they share the ground). The viewer's side panel lists the
+lanes and each network's live distance and heading difference to Ostrich.
 
-    ostrich-gl env PYTHONPATH=src python experiments/11_neural_dynamics/drive.py \\
-        --checkpoint experiments/11_neural_dynamics/models/budget_hard_B4000000_s0.pt --compare
+The scene is the training setup: the robot as in robot.build_model (velocity drive,
+gain --k-p, no damping) on the ground plane or on a terrain.generate() heightfield,
+stepped at dt = 0.02 s.
+
+    PYTHONPATH=src:<newton> python experiments/11_neural_dynamics/drive.py            # demo models
+    ... drive.py --model "mine=path/to/model.pt" --model "other=..." --terrain-seed 100
 """
 import argparse
 import os
@@ -33,24 +38,42 @@ from ostrich import InteractiveSimulator, LoggingConfig, RenderingConfig, Simula
 
 os.environ.setdefault("PYOPENGL_PLATFORM", "glx")
 DT = 0.02
+LANE = 3.5
+MODELS = HERE / "models"
+DEMO = [("random commands, NeRD MLP, 4M", MODELS / "budget_hard_B4000000_s0.pt"),
+        ("driving + random mix, large MLP, 4M", MODELS / "drive_mix-large_s0.pt"),
+        ("driving only, large MLP, 4M", MODELS / "drive_drive-large_s0.pt")]
+
+
+def yaw_of(q):
+    return np.arctan2(2 * (q[6] * q[5] + q[3] * q[4]), 1 - 2 * (q[4] ** 2 + q[5] ** 2))
 
 
 class DriveSimulator(InteractiveSimulator):
-    def __init__(self, args, terrain):
-        self.args, self.terrain = args, terrain
-        self.num_worlds = 2 if args.compare else 1
+    def __init__(self, args, models, terrain):
+        self.args, self.models, self.terrain = args, models, terrain
+        self.ostrich = not args.no_ostrich
+        self.first = 1 if self.ostrich else 0
+        self.num_worlds = self.first + len(models)
         super().__init__(
             SimulationConfig(duration_seconds=args.duration, target_timestep_seconds=DT, num_worlds=self.num_worlds,
                              use_cuda_graph=False),
             RenderingConfig(vis_type="gl", target_fps=25, real_time=True, start_paused=False),
-            NeuralEngineConfig(checkpoint=args.checkpoint, compare=args.compare, terrain=terrain, dt=DT),
+            NeuralEngineConfig(checkpoints=tuple(str(p) for _, p in models), compare=self.ostrich, terrain=terrain, dt=DT),
             LoggingConfig(),
         )
-        # side by side on flat ground; on terrain both robots share the same ground, so overlay them
-        self.viewer.set_world_offsets((0.0, 3.0 if (args.compare and terrain is None) else 0.0, 0.0))
+        self.viewer.set_world_offsets((0.0, LANE if terrain is None else 0.0, 0.0))
+        if not args.detailed:
+            # the collision shapes (what the simulator and the networks see), no shadows (switched off
+            # after the first frame, which sets up the light matrix): ~10x cheaper to draw than the
+            # visual meshes, which an integrated GPU can struggle with
+            self.viewer.show_collision = True
         self.dofs = self.model.joint_dof_count // self.num_worlds
         self._cmd = np.zeros(3, np.float32)
+        self._start = (self.current_state.body_q.numpy().copy(), self.current_state.body_qd.numpy().copy())
+        self._gaps = [(0.0, 0.0)] * len(models)
         self._segments = 0
+        self.viewer.register_ui_callback(self._panel, "side")
 
     def build_model(self):
         z0 = 0.5
@@ -61,9 +84,10 @@ class DriveSimulator(InteractiveSimulator):
             z, _ = R.height_normal(self.terrain.tensors(), torch.zeros(()), torch.zeros(()))
             z0 += float(z)
         create_helhest_junior_model(self.builder, xform=wp.transform(wp.vec3(0.0, 0.0, z0), wp.quat_identity()),
-                                    is_visible=True, control_mode="velocity", k_p=self.args.k_p, k_d=0.0)
+                                    is_visible=self.args.detailed, control_mode="velocity", k_p=self.args.k_p, k_d=0.0)
         return self.builder.finalize_replicated(num_worlds=self.num_worlds, gravity=-9.81)
 
+    # ---------- input ----------
     def _update_input(self):
         """I/J/K/L as in examples/helhest_junior/control.py, rate-limited."""
         left = right = 0.0
@@ -80,46 +104,83 @@ class DriveSimulator(InteractiveSimulator):
         seg_dt = self.steps_per_segment * self.clock.dt
         limit = np.where(np.abs(target) >= np.abs(self._cmd), 10.0, 20.0) * seg_dt       # rad/s^2 up / down
         self._cmd = (self._cmd + np.clip(target - self._cmd, -limit, limit)).astype(np.float32)
-        if self.args.compare and v.is_key_down("u"):
-            self._resync()
+        if self.ostrich and v.is_key_down("u"):
+            self._copy_world0()
+        if v.is_key_down("r"):
+            self._restart()
 
-    def _resync(self):
-        """Copy the Ostrich robot's state (world 0) onto the network robot (world 1)."""
+    def _copy_world0(self):
+        """Put every network robot onto the Ostrich robot (world 0)."""
         for arr in (self.current_state.body_q, self.current_state.body_qd):
-            x = arr.numpy()
-            x[4:8] = x[0:4]
-            arr.assign(x)
+            x = arr.numpy().reshape(self.num_worlds, 4, -1)
+            x[1:] = x[0]
+            arr.assign(x.reshape(-1, x.shape[-1]))
+
+    def _restart(self):
+        self.current_state.body_q.assign(self._start[0])
+        self.current_state.body_qd.assign(self._start[1])
+        self._cmd[:] = 0.0
 
     def control_policy(self, current_state):
         tv = np.zeros((self.num_worlds, self.dofs), np.float32)
         tv[:, robot.WHEEL_DOFS] = self._cmd
         self.control.joint_target_vel.assign(tv.reshape(-1))
 
+    # ---------- reporting ----------
+    def _measure(self):
+        if not self.ostrich:
+            return
+        q = self.current_state.body_q.numpy().reshape(self.num_worlds, 4, 7)[:, 0]
+        self._gaps = [(float(np.linalg.norm(q[w, :3] - q[0, :3])),
+                       float(np.degrees((yaw_of(q[w]) - yaw_of(q[0]) + np.pi) % (2 * np.pi) - np.pi)))
+                      for w in range(1, self.num_worlds)]
+
+    def _panel(self, imgui):
+        imgui.text("I/K forward/back   J/L turn")
+        imgui.text("U snap networks onto Ostrich   R restart")
+        imgui.text(f"wheel targets [rad/s]: {self._cmd[0]:+.1f} {self._cmd[1]:+.1f} {self._cmd[2]:+.1f}")
+        imgui.separator()
+        where = "along +y" if self.terrain is None else "overlaid"
+        imgui.text(f"lanes ({where}):")
+        if self.ostrich:
+            imgui.text("  0  Ostrich (ground truth)")
+        for i, (label, _) in enumerate(self.models):
+            gap = f"   {self._gaps[i][0]:5.2f} m {self._gaps[i][1]:+6.1f} deg" if self.ostrich else ""
+            imgui.text(f"  {self.first + i}  {label}{gap}")
+
     def _run_simulation_segment(self, segment_num):
         self._update_input()
         super()._run_simulation_segment(segment_num)
         self._segments += 1
-        if self.args.compare and self._segments % 25 == 0:
-            q = self.current_state.body_q.numpy()
-            d = np.linalg.norm(q[4, :3] - q[0, :3])
-            yaw = [np.arctan2(2 * (b[6] * b[5] + b[3] * b[4]), 1 - 2 * (b[4] ** 2 + b[5] ** 2)) for b in (q[0], q[4])]
-            dyaw = np.degrees((yaw[1] - yaw[0] + np.pi) % (2 * np.pi) - np.pi)
-            print(f"t = {self.clock.time:6.1f} s  cmd {self._cmd.round(1)}  network - Ostrich: "
-                  f"position {d:.2f} m, heading {dyaw:+.1f} deg", flush=True)
+        if self._segments == 1 and not self.args.detailed:
+            self.viewer.renderer.draw_shadows = False
+        self._measure()
+        if self.ostrich and self._segments % 25 == 0:
+            gaps = "  ".join(f"[{self.first + i}] {d:.2f} m {h:+.1f} deg" for i, (d, h) in enumerate(self._gaps))
+            print(f"t = {self.clock.time:6.1f} s  network - Ostrich: {gaps}", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--checkpoint", required=True)
-    ap.add_argument("--compare", action="store_true", help="Ostrich (world 0) next to the network (world 1)")
+    ap.add_argument("--model", action="append", default=[], metavar="LABEL=PATH",
+                    help="a network to drive (repeatable); default: the demo models found in models/")
+    ap.add_argument("--no-ostrich", action="store_true", help="networks only, no Ostrich lane")
     ap.add_argument("--terrain-seed", type=int, default=-1, help="-1: flat ground")
     ap.add_argument("--k-p", type=float, default=250.0, help="wheel drive gain (training range 100-1000)")
     ap.add_argument("--speed", type=float, default=5.0, help="wheel target for I/K [rad/s]")
     ap.add_argument("--turn", type=float, default=3.0, help="differential wheel target for J/L [rad/s]")
-    ap.add_argument("--duration", type=float, default=600.0)
+    ap.add_argument("--duration", type=float, default=3600.0)
+    ap.add_argument("--detailed", action="store_true", help="draw the detailed visual meshes and shadows")
     a = ap.parse_args()
+    if a.model:
+        models = [tuple(m.split("=", 1)) if "=" in m else (pathlib.Path(m).stem, m) for m in a.model]
+    else:
+        models = [(label, p) for label, p in DEMO if p.exists()]
+        missing = [str(p.name) for _, p in DEMO if not p.exists()]
+        if missing:
+            print(f"demo checkpoints not found, skipped: {', '.join(missing)}")
     terrain = None if a.terrain_seed < 0 else TR.generate(TR.TerrainConfig(seed=a.terrain_seed))
-    DriveSimulator(a, terrain).run()
+    DriveSimulator(a, models, terrain).run()
 
 
 if __name__ == "__main__":

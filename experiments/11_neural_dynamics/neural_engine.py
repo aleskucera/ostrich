@@ -8,8 +8,9 @@ training, and writes the predicted next bodies to state_out. The simulator's
 contacts are ignored: the network computes its own contact features against
 the ground plane or the given terrain.
 
-CompareSolver steps Ostrich on every world, then overwrites the chosen worlds
-with the network's prediction, so the same commands drive both side by side.
+CompareSolver steps Ostrich on every world, then each network overwrites its
+own world, so the same commands drive all of them side by side. MultiSolver runs
+several networks without Ostrich.
 
 NeuralEngineConfig plugs either into an InteractiveSimulator.
 """
@@ -59,11 +60,30 @@ class NeuralSolver:
     def _per_world(self, arr, width):
         return wp.to_torch(arr).view(self.W, -1, width) if width else wp.to_torch(arr).view(self.W, -1)
 
+    WARMUP = 3       # eager steps before the CUDA graph capture (torch needs a warm-up pass)
+
     @torch.no_grad()
     def step(self, state_in, state_out, control, contacts, dt):
+        """On CUDA the step runs as a torch CUDA graph (one launch instead of ~150 small
+        kernels: ~4 ms -> well under 1 ms on a laptop GPU), recaptured if the simulator
+        hands over different state or control arrays."""
         if abs(dt - self.dt) > 1e-6:
             raise ValueError(f"the network was trained at dt = {self.dt} s, the simulator steps {dt} s")
         wp.synchronize_device(self.model.device)            # warp's stream wrote state_in / controls
+        self._calls = getattr(self, "_calls", 0) + 1
+        if self.device.type != "cuda" or self._calls <= self.WARMUP:
+            self._compute(state_in, state_out, control)
+        else:
+            key = (id(state_in), id(state_out), id(control))
+            if getattr(self, "_graph", None) is None or key != self._key:
+                self._graph, self._key = torch.cuda.CUDAGraph(), key
+                with torch.cuda.graph(self._graph):
+                    self._compute(state_in, state_out, control)
+            self._graph.replay()
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()   # before warp reads state_out
+
+    def _compute(self, state_in, state_out, control):
         w = self.worlds
         bq = self._per_world(state_in.body_q, 7)[w].double()
         bqd = self._per_world(state_in.body_qd, 6)[w].double()
@@ -75,12 +95,21 @@ class NeuralSolver:
         nbq, nbqd = R.bodies_from_generalized(R.prediction_to_state(s, pred), self.offsets, self.axis, self.com)
         self._per_world(state_out.body_q, 7)[w] = nbq.float()
         self._per_world(state_out.body_qd, 6)[w] = nbqd.float()
-        if self.device.type == "cuda":
-            torch.cuda.current_stream(self.device).synchronize()   # before warp reads state_out
+
+
+class MultiSolver:
+    """Several networks, each driving its own worlds."""
+
+    def __init__(self, solvers):
+        self.solvers = solvers
+
+    def step(self, state_in, state_out, control, contacts, dt):
+        for s in self.solvers:
+            s.step(state_in, state_out, control, contacts, dt)
 
 
 class CompareSolver:
-    """Ostrich on all worlds, then the network overwrites `neural.worlds`.
+    """Ostrich on all worlds, then the networks overwrite their worlds.
 
     The Ostrich step (with its own collision pass into a private contacts buffer)
     runs in a CUDA graph: launched kernel by kernel it takes ~150 ms per step on a
@@ -89,7 +118,7 @@ class CompareSolver:
 
     WARMUP = 2       # uncaptured steps first: module loading cannot happen inside a capture
 
-    def __init__(self, model, ostrich, neural):
+    def __init__(self, model, ostrich, neural: list):
         self.model, self.ostrich, self.neural = model, ostrich, neural
         self.contacts = model.contacts()
         self.graph, self.key, self.calls = None, None, 0
@@ -109,21 +138,24 @@ class CompareSolver:
                     self._ostrich_step(state_in, state_out, control, dt)
                 self.graph, self.key = cap.graph, key
             wp.capture_launch(self.graph)
-        self.neural.step(state_in, state_out, control, contacts, dt)
+        for n in self.neural:
+            n.step(state_in, state_out, control, contacts, dt)
 
 
 @dataclass(frozen=True)
 class NeuralEngineConfig(EngineConfig):
-    checkpoint: str = ""
-    compare: bool = False          # world 0 = Ostrich, world 1 = network
+    checkpoints: tuple = ()        # one network per world (after Ostrich's world 0 when comparing)
+    compare: bool = False          # world 0 = Ostrich, worlds 1.. = the networks
     terrain: Any = None            # terrain.Terrain or None
     dt: float = 0.02
 
     def create_engine(self, model, sim_steps: Optional[int] = None, logging_config=None,
                       differentiable_simulation=None):
+        first = 1 if self.compare else 0
+        assert model.world_count == first + len(self.checkpoints), "one world per network (+ Ostrich's)"
+        nets = [NeuralSolver(model, ck, self.terrain, worlds=[first + i], dt=self.dt) for i, ck in enumerate(self.checkpoints)]
         if not self.compare:
-            return NeuralSolver(model, self.checkpoint, self.terrain, dt=self.dt)
-        assert model.world_count == 2, "compare mode needs two worlds"
+            return MultiSolver(nets)
         ostrich = robot.engine_config().create_engine(model, sim_steps=sim_steps, logging_config=robot.LoggingConfig(),
                                                       differentiable_simulation=False)
-        return CompareSolver(model, ostrich, NeuralSolver(model, self.checkpoint, self.terrain, worlds=[1], dt=self.dt))
+        return CompareSolver(model, ostrich, nets)

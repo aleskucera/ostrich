@@ -132,7 +132,8 @@ def to_base_frame(state, point1, normal):
     p, qc = state[..., :3], state[..., 3:7]
     sb = state.clone()
     sb[..., :3] = 0.0
-    sb[..., 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=state.dtype, device=state.device)
+    sb[..., 3:6] = 0.0                               # identity quaternion (in place: CUDA-graph safe)
+    sb[..., 6] = 1.0
     sb[..., 10:13] = quat_rotate_inv(qc, state[..., 10:13])
     sb[..., 13:16] = quat_rotate_inv(qc, state[..., 13:16])
     qs = qc.unsqueeze(-2)
