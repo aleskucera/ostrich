@@ -152,7 +152,7 @@ class DriveSimulator(InteractiveSimulator):
         self._update_input()
         super()._run_simulation_segment(segment_num)
         self._segments += 1
-        if self._segments == 1 and not self.args.detailed:
+        if self._segments == 2 and not self.args.detailed:           # frame 1 was drawn with shadows
             self.viewer.renderer.draw_shadows = False
         self._measure()
         if self.ostrich and self._segments % 25 == 0:
