@@ -77,3 +77,9 @@ def add_to_builder(builder, terrain: Terrain):
     builder.add_shape_heightfield(
         xform=wp.transform(wp.vec3(terrain.x0 + hx, terrain.y0 + hy, 0.0), wp.quat_identity()),
         heightfield=newton.Heightfield(data=np.ascontiguousarray(terrain.H), nrow=nrow, ncol=ncol, hx=hx, hy=hy))
+
+
+def coarsened(terrain: Terrain, cell: float) -> Terrain:
+    """Every k-th grid sample (k = cell / terrain.cell), for drawing only."""
+    k = max(1, int(round(cell / terrain.cell)))
+    return Terrain(np.ascontiguousarray(terrain.H[::k, ::k]), terrain.x0, terrain.y0, terrain.cell * k)

@@ -36,6 +36,7 @@ import terrain as TR  # noqa: E402
 from neural_engine import NeuralEngineConfig  # noqa: E402
 from examples.helhest_junior.common import create_helhest_junior_model  # noqa: E402
 from ostrich import InteractiveSimulator, LoggingConfig, RenderingConfig, SimulationConfig  # noqa: E402
+from ostrich.core.model_builder import OstrichModelBuilder  # noqa: E402
 
 os.environ.setdefault("PYOPENGL_PLATFORM", "glx")
 DT = 0.02
@@ -64,6 +65,11 @@ class DriveSimulator(InteractiveSimulator):
                                ostrich_fixed_iterations=args.exact_ostrich),
             LoggingConfig(),
         )
+        if terrain is not None:
+            # draw a coarse copy of the terrain: at full resolution (4M vertices for 100 m at 5 cm)
+            # the viewer takes ~165 ms per frame on an integrated GPU. Physics and the networks keep
+            # the full terrain; the drawing model has the same bodies, so log_state works unchanged.
+            self.viewer.set_model(self._build(OstrichModelBuilder(), TR.coarsened(terrain, args.render_cell)))
         self.viewer.set_world_offsets((0.0, LANE if terrain is None else 0.0, 0.0))
         if not args.detailed:
             # the collision shapes (what the simulator and the networks see), no shadows (switched off
@@ -80,18 +86,21 @@ class DriveSimulator(InteractiveSimulator):
         self.viewer.register_ui_callback(self._panel, "side")
 
     def build_model(self):
+        return self._build(self.builder, self.terrain)
+
+    def _build(self, builder, terrain):
         z0 = 0.5
         shared = None
-        if self.terrain is None:
-            self.builder.add_ground_plane()
+        if terrain is None:
+            builder.add_ground_plane()
         else:
-            shared = type(self.builder)()                    # the terrain once, shared by every lane
-            TR.add_to_builder(shared, self.terrain)
-            z, _ = R.height_normal(self.terrain.tensors(), torch.zeros(()), torch.zeros(()))
+            shared = type(builder)()                         # the terrain once, shared by every lane
+            TR.add_to_builder(shared, terrain)
+            z, _ = R.height_normal(self.terrain.tensors(), torch.zeros(()), torch.zeros(()))   # start on the true terrain
             z0 += float(z)
-        create_helhest_junior_model(self.builder, xform=wp.transform(wp.vec3(0.0, 0.0, z0), wp.quat_identity()),
+        create_helhest_junior_model(builder, xform=wp.transform(wp.vec3(0.0, 0.0, z0), wp.quat_identity()),
                                     is_visible=self.args.detailed, control_mode="velocity", k_p=self.args.k_p, k_d=0.0)
-        return self.builder.finalize_replicated(num_worlds=self.num_worlds, gravity=-9.81, global_builder=shared)
+        return builder.finalize_replicated(num_worlds=self.num_worlds, gravity=-9.81, global_builder=shared)
 
     # ---------- input ----------
     def _update_input(self):
@@ -180,6 +189,7 @@ def main():
     ap.add_argument("--no-ostrich", action="store_true", help="networks only, no Ostrich lane")
     ap.add_argument("--terrain-seed", type=int, default=-1, help="-1: flat ground")
     ap.add_argument("--terrain-extent", type=float, default=30.0, help="terrain side length [m] (as in its dataset)")
+    ap.add_argument("--render-cell", type=float, default=0.5, help="grid spacing of the drawn terrain [m] (physics: 0.05)")
     ap.add_argument("--k-p", type=float, default=250.0, help="wheel drive gain (training range 100-1000)")
     ap.add_argument("--speed", type=float, default=5.0, help="wheel target for I/K [rad/s]")
     ap.add_argument("--turn", type=float, default=3.0, help="differential wheel target for J/L [rad/s]")
