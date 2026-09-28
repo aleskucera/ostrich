@@ -146,6 +146,7 @@ class CompareSolver:
 class NeuralEngineConfig(EngineConfig):
     checkpoints: tuple = ()        # one network per world (after Ostrich's world 0 when comparing)
     compare: bool = False          # world 0 = Ostrich, worlds 1.. = the networks
+    ostrich_fixed_iterations: bool = True   # False: early stopping, ~4.6x cheaper (see robot.engine_config)
     terrain: Any = None            # terrain.Terrain or None
     dt: float = 0.02
 
@@ -156,6 +157,6 @@ class NeuralEngineConfig(EngineConfig):
         nets = [NeuralSolver(model, ck, self.terrain, worlds=[first + i], dt=self.dt) for i, ck in enumerate(self.checkpoints)]
         if not self.compare:
             return MultiSolver(nets)
-        ostrich = robot.engine_config().create_engine(model, sim_steps=sim_steps, logging_config=robot.LoggingConfig(),
+        ostrich = robot.engine_config(self.ostrich_fixed_iterations).create_engine(model, sim_steps=sim_steps, logging_config=robot.LoggingConfig(),
                                                       differentiable_simulation=False)
         return CompareSolver(model, ostrich, nets)

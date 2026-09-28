@@ -59,7 +59,8 @@ class DriveSimulator(InteractiveSimulator):
             SimulationConfig(duration_seconds=args.duration, target_timestep_seconds=DT, num_worlds=self.num_worlds,
                              use_cuda_graph=False),
             RenderingConfig(vis_type="gl", target_fps=25, real_time=True, start_paused=False),
-            NeuralEngineConfig(checkpoints=tuple(str(p) for _, p in models), compare=self.ostrich, terrain=terrain, dt=DT),
+            NeuralEngineConfig(checkpoints=tuple(str(p) for _, p in models), compare=self.ostrich, terrain=terrain, dt=DT,
+                               ostrich_fixed_iterations=args.exact_ostrich),
             LoggingConfig(),
         )
         self.viewer.set_world_offsets((0.0, LANE if terrain is None else 0.0, 0.0))
@@ -171,6 +172,9 @@ def main():
     ap.add_argument("--turn", type=float, default=3.0, help="differential wheel target for J/L [rad/s]")
     ap.add_argument("--duration", type=float, default=3600.0)
     ap.add_argument("--detailed", action="store_true", help="draw the detailed visual meshes and shadows")
+    ap.add_argument("--exact-ostrich", action="store_true",
+                    help="Ostrich with the fixed 16 solver iterations used for the training data (~4.6x more GPU "
+                         "work than the default early stopping, which stays within ~0.1 m over 8 s)")
     a = ap.parse_args()
     if a.model:
         models = [tuple(m.split("=", 1)) if "=" in m else (pathlib.Path(m).stem, m) for m in a.model]

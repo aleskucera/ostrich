@@ -53,20 +53,22 @@ def collision_pipeline(model, triangle_pairs_per_world: int = 16384):
                                     max_triangle_pairs=triangle_pairs_per_world * model.world_count)
 
 
-def engine_config() -> OstrichEngineConfig:
+def engine_config(fixed_iterations: bool = True) -> OstrichEngineConfig:
     """examples/conf/engine/ostrich.yaml settings, made Markov and world-independent:
     no warm start (it seeds a step with the previous step's forces, i.e. history
     beyond (state, control)) and fixed solver iteration counts (early stopping is
-    decided across all worlds and couples them)."""
+    decided across all worlds and couples them). fixed_iterations=False keeps early
+    stopping (Newton atol 1e-3): ~4.6x cheaper for one interactive world, and within
+    ~0.1 m of the fixed-iteration trajectory over an 8 s drive."""
     ec = OstrichEngineConfig(
-        nr=NewtonRaphsonConfig(max_iters=16, backtrack_min_iter=4, atol=1e-5, w_relaxation=0.5),
+        nr=NewtonRaphsonConfig(max_iters=16, backtrack_min_iter=4, atol=1e-3, w_relaxation=0.5),
         linear=LinearSolverConfig(max_iters=26, tol=1e-3, atol=1e-3, regularization=1e-6),
         compliance=ComplianceConfig(joint=6e-10, contact=1e-6, friction=1e-8),
         contacts=ContactsConfig(max_per_world=256,
                                 reduction=ContactReductionConfig(policy="fps", max_per_pair=8)),
         warm_start=WarmStartConfig(enabled=False),
     )
-    return fixed_iteration_config(ec)
+    return fixed_iteration_config(ec) if fixed_iterations else ec
 
 
 def create_engine(model, num_steps: int):
