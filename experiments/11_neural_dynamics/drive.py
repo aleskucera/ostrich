@@ -4,6 +4,7 @@ in Newton's GL viewer.
     I / K   forward / backward        J / L   turn left / right
     U       put every network robot back onto the Ostrich robot
     R       restart everyone from the start pose
+    0-9     show / hide that lane (on terrain the robots overlap, so hide some to compare)
     SPACE   pause (viewer)
 
 Every lane gets the same wheel commands. Lane 0 is Ostrich (unless --no-ostrich),
@@ -74,6 +75,8 @@ class DriveSimulator(InteractiveSimulator):
         self._start = (self.current_state.body_q.numpy().copy(), self.current_state.body_qd.numpy().copy())
         self._gaps = [(0.0, 0.0)] * len(models)
         self._segments = 0
+        self._visible = set(range(self.num_worlds))
+        self._digit_was_down = [False] * min(self.num_worlds, 10)
         self.viewer.register_ui_callback(self._panel, "side")
 
     def build_model(self):
@@ -109,6 +112,12 @@ class DriveSimulator(InteractiveSimulator):
             self._copy_world0()
         if v.is_key_down("r"):
             self._restart()
+        for lane, was in enumerate(self._digit_was_down):
+            down = v.is_key_down(str(lane))
+            if down and not was:                                     # toggle on the key press
+                self._visible ^= {lane}
+                self.viewer.set_visible_worlds(sorted(self._visible) or None)
+            self._digit_was_down[lane] = down
 
     def _copy_world0(self):
         """Put every network robot onto the Ostrich robot (world 0)."""
@@ -138,16 +147,17 @@ class DriveSimulator(InteractiveSimulator):
 
     def _panel(self, imgui):
         imgui.text("I/K forward/back   J/L turn")
-        imgui.text("U snap networks onto Ostrich   R restart")
+        imgui.text("U snap networks onto Ostrich   R restart   0-9 show/hide lane")
         imgui.text(f"wheel targets [rad/s]: {self._cmd[0]:+.1f} {self._cmd[1]:+.1f} {self._cmd[2]:+.1f}")
         imgui.separator()
         where = "along +y" if self.terrain is None else "overlaid"
         imgui.text(f"lanes ({where}):")
+        shown = lambda w: " " if w in self._visible else "(hidden) "
         if self.ostrich:
-            imgui.text("  0  Ostrich (ground truth)")
+            imgui.text(f"  0  {shown(0)}Ostrich (ground truth)")
         for i, (label, _) in enumerate(self.models):
             gap = f"   {self._gaps[i][0]:5.2f} m {self._gaps[i][1]:+6.1f} deg" if self.ostrich else ""
-            imgui.text(f"  {self.first + i}  {label}{gap}")
+            imgui.text(f"  {self.first + i}  {shown(self.first + i)}{label}{gap}")
 
     def _run_simulation_segment(self, segment_num):
         self._update_input()
