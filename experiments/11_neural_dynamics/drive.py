@@ -81,15 +81,17 @@ class DriveSimulator(InteractiveSimulator):
 
     def build_model(self):
         z0 = 0.5
+        shared = None
         if self.terrain is None:
             self.builder.add_ground_plane()
         else:
-            TR.add_to_builder(self.builder, self.terrain)
+            shared = type(self.builder)()                    # the terrain once, shared by every lane
+            TR.add_to_builder(shared, self.terrain)
             z, _ = R.height_normal(self.terrain.tensors(), torch.zeros(()), torch.zeros(()))
             z0 += float(z)
         create_helhest_junior_model(self.builder, xform=wp.transform(wp.vec3(0.0, 0.0, z0), wp.quat_identity()),
                                     is_visible=self.args.detailed, control_mode="velocity", k_p=self.args.k_p, k_d=0.0)
-        return self.builder.finalize_replicated(num_worlds=self.num_worlds, gravity=-9.81)
+        return self.builder.finalize_replicated(num_worlds=self.num_worlds, gravity=-9.81, global_builder=shared)
 
     # ---------- input ----------
     def _update_input(self):

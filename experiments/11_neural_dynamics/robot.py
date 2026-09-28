@@ -34,15 +34,18 @@ WHEEL_AXIS = np.array([0.0, 1.0, 0.0])   # wheel joint axis in the chassis frame
 
 def build_model(num_worlds: int, k_p: float = 250.0, terrain=None):
     """num_worlds replicas of the Helhest Junior above a ground plane, or above a
-    terrain.Terrain heightfield shared by all worlds."""
+    terrain.Terrain heightfield shared by all worlds (one global shape: replicated per
+    world, a 100 m terrain x 2000 worlds exceeds warp's 32-bit array size)."""
     b = OstrichModelBuilder()
+    shared = None
     if terrain is None:
         b.add_ground_plane()
     else:
-        add_terrain(b, terrain)
+        shared = OstrichModelBuilder()
+        add_terrain(shared, terrain)
     create_helhest_junior_model(b, xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()), is_visible=False,
                                 control_mode="velocity", k_p=k_p, k_d=0.0)
-    return b.finalize_replicated(num_worlds=num_worlds, gravity=-9.81)
+    return b.finalize_replicated(num_worlds=num_worlds, gravity=-9.81, global_builder=shared)
 
 
 def collision_pipeline(model, triangle_pairs_per_world: int = 16384):
@@ -87,13 +90,12 @@ class ContactSlots:
 def contact_slots(model) -> ContactSlots:
     """NeRD fixed contact slots for one world (identical for every world)."""
     bpw = model.body_count // model.world_count
-    spw = model.shape_count // model.world_count
     types, scales = model.shape_type.numpy(), model.shape_scale.numpy()
     xforms, bodies = model.shape_transform.numpy(), model.shape_body.numpy()
     flags = model.shape_flags.numpy()
     collide = int(newton.ShapeFlags.COLLIDE_SHAPES)
     body, point0, thickness, kind = [], [], [], []
-    for s in range(spw):
+    for s in np.nonzero(model.shape_world.numpy() == 0)[0]:          # world 0's shapes (global ones are -1)
         if bodies[s] < 0 or not (int(flags[s]) & collide):
             continue
         tf = wp.transform(wp.vec3(*xforms[s][:3]), wp.quat(*xforms[s][3:]))
