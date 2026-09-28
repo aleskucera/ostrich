@@ -167,6 +167,7 @@ def main():
                     help="a network to drive (repeatable); default: the demo models found in models/")
     ap.add_argument("--no-ostrich", action="store_true", help="networks only, no Ostrich lane")
     ap.add_argument("--terrain-seed", type=int, default=-1, help="-1: flat ground")
+    ap.add_argument("--terrain-extent", type=float, default=30.0, help="terrain side length [m] (as in its dataset)")
     ap.add_argument("--k-p", type=float, default=250.0, help="wheel drive gain (training range 100-1000)")
     ap.add_argument("--speed", type=float, default=5.0, help="wheel target for I/K [rad/s]")
     ap.add_argument("--turn", type=float, default=3.0, help="differential wheel target for J/L [rad/s]")
@@ -183,7 +184,7 @@ def main():
         missing = [str(p.name) for _, p in DEMO if not p.exists()]
         if missing:
             print(f"demo checkpoints not found, skipped: {', '.join(missing)}")
-    terrain = None if a.terrain_seed < 0 else TR.generate(TR.TerrainConfig(seed=a.terrain_seed))
+    terrain = None if a.terrain_seed < 0 else TR.generate(TR.TerrainConfig(seed=a.terrain_seed, extent=a.terrain_extent))
     DriveSimulator(a, models, terrain).run()
 
 

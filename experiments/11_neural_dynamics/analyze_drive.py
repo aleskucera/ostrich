@@ -13,7 +13,7 @@ from collections import defaultdict
 import numpy as np
 
 STEPS = (50, 100, 250, 500)
-ORDER = ("iid-nerd", "iid-large", "drive-nerd", "drive-large", "drive-large-200k", "mix-large")
+ORDER = ("iid-nerd", "iid-large", "terrain30-nerd", "drive-nerd", "drive-large", "drive-large-200k", "mix-large")
 
 
 def main(grid):

@@ -74,6 +74,7 @@ class GenConfig:
     ang_vel_max: float = 1.0
     wheel_rate_max: float = 8.0
     terrain_seed: int = -1           # -1: flat ground; else terrain.generate(TerrainConfig(seed=...))
+    terrain_extent: float = 30.0     # terrain side length [m]; keep xy_range + travel inside half of it
     # wheel commands: "iid" = a fresh uniform target every step (NeRD); "drive" = keyboard-like
     command_mode: str = "iid"
     settle_steps: int = 0            # unrecorded zero-command steps before recording (the robot lands)
@@ -207,8 +208,12 @@ class DriveCommands:
         return self.cmd.clone()
 
 
+def terrain_config(cfg: GenConfig):
+    return TR.TerrainConfig(seed=cfg.terrain_seed, extent=cfg.terrain_extent)
+
+
 def make_terrain(cfg: GenConfig):
-    return None if cfg.terrain_seed < 0 else TR.generate(TR.TerrainConfig(seed=cfg.terrain_seed))
+    return None if cfg.terrain_seed < 0 else TR.generate(terrain_config(cfg))
 
 
 def simulate_trajectories(cfg: GenConfig, gen: torch.Generator, log=print):
@@ -321,7 +326,7 @@ def generate(cfg: GenConfig, out_path: pathlib.Path, log=print):
         if terrain is not None:
             g.create_dataset("terrain_H", data=terrain.H)
             g.attrs["terrain_origin"], g.attrs["terrain_cell"] = (terrain.x0, terrain.y0), terrain.cell
-            g.attrs["terrain_config"] = json.dumps(dataclasses.asdict(TR.TerrainConfig(seed=cfg.terrain_seed)))
+            g.attrs["terrain_config"] = json.dumps(dataclasses.asdict(terrain_config(cfg)))
     log(f"wrote {out_path}: {N} trajectories x {T} steps")
 
 
