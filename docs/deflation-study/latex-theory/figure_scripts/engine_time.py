@@ -4,7 +4,9 @@ Median GPU time per Newton iteration from the engine's per-component profiler (o
 engine step captured as a CUDA graph and replayed, at five states along the rollout),
 stacked: the preconditioner phase (for DPCR: row selection, A Z, Cholesky factor and
 E⁻¹ of A_SS, diag(A_F)) and the PCR solve, at the production budget (cap 16), for one
-world and for 64 worlds. The experiment itself is test_scripts/deflation/engine_dpcr.py
+world. (W = 64 was dropped on 2026-12-01: with the tracked MARV, k = 312 rows on the
+per-column loop factorization, it took more than 12 minutes; add 64 to WORLDS to
+restore the second row.) The experiment itself is test_scripts/deflation/engine_dpcr.py
 (forward_time); scenes: engine_scenes.py.
 
 Needs the CUDA device. Takes about 20 minutes.
@@ -31,7 +33,7 @@ from test_scripts.deflation.engine_dpcr import VARIANTS, forward_time
 from test_scripts.deflation.engine_scenes import SCENES
 
 BLUE, ORANGE, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#2b2b29", "#8a8980", "#e4e3dd"
-WORLDS = (1, 64)
+WORLDS = (1,)
 
 
 def main():
@@ -42,7 +44,7 @@ def main():
             print(f"W={W:3d} {scene:8s} {variant:15s} " + "  ".join(f"{k} {v:.3g} ms" for k, v in r.items()))
 
     plt.rcParams.update({"font.family": "serif", "font.size": 8})
-    fig, axes = plt.subplots(len(WORLDS), len(SCENES), figsize=(6.3, 4.4))
+    fig, axes = plt.subplots(len(WORLDS), len(SCENES), figsize=(6.3, 0.6 + 2.0 * len(WORLDS)), squeeze=False)
     x = np.arange(len(VARIANTS))
     for row, W in enumerate(WORLDS):
         for col, scene in enumerate(SCENES):
@@ -67,7 +69,7 @@ def main():
         axes[row, 0].set_ylabel("ms per Newton iteration")
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", ncol=2, frameon=False, fontsize=7)
-    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.tight_layout(rect=(0, 0.1 / len(WORLDS), 1, 1))
     print(save_fig(fig, __file__))
 
 

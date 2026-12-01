@@ -42,6 +42,11 @@ END_STEPS = (5, 10, 20, 30, 40)
 WINDOWS = (1, None)
 N_VEL_DRAWS = 8
 HX, HYZ = 0.25, 0.05                             # half extents of a link
+# Density of the light links [kg/m^3]; the heavy ones are mass_ratio times denser. 10 gives
+# 0.05 / 5 kg links (mass ratio 100). The joints are compliant (compliance.joint = 1e-5), so
+# they stretch with the load they carry; worst joint gap over 300 steps of the 12-link chain:
+# 1000 -> visibly apart (0.1 m by step 40, until 2026-12-01), 100 -> 85 mm, 30 -> 22 mm, 10 -> 7 mm.
+BASE_DENSITY = 10.0
 KE = 100.0
 N_JOINT_ROWS = None                              # engine.dims.offset_ctrl, set in main
 
@@ -66,7 +71,7 @@ def build_chain(links, mass_ratio, num_worlds=1):
     rot = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -wp.pi * 0.5)
     joints, parent = [], -1
     for k in range(links):
-        rho = 1000.0 * (mass_ratio if k % 2 else 1.0)
+        rho = BASE_DENSITY * (mass_ratio if k % 2 else 1.0)
         link = builder.add_link()
         builder.add_shape_box(link, hx=HX, hy=HYZ, hz=HYZ,
                               cfg=newton.ModelBuilder.ShapeConfig(has_shape_collision=False, density=rho))

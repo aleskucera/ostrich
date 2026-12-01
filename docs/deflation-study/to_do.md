@@ -81,3 +81,54 @@ To do:
 - Decide which preconditioner the engine should default to: diag(A_F) is
   needed for the adjoint (§7.2), but may cost forward iterations.
 - State the preconditioner in the captions of Figures 4, 5 and 7.
+
+## 4. Strength rows can make A_SS singular (hotfix in place, fix properly)
+
+Found 2026-12-01 on the tracked MARV (`engine_scenes.py`, 48 track capsules
+on FIXED track joints, k = 312 + 8). "DPCR + 8 rows" failed: the float32
+Cholesky of E = A_SS hit a non-positive pivot, L became inf/NaN, and the
+solves (and with default contact compliance also the state) went NaN.
+
+Cause (diagnosed with the failing system, see below): after eliminating the
+joint/control rows, the whole tracked MARV acts as one rigid body (each
+capsule is held by a 6-row FIXED joint, the flippers by stiff velocity
+control). Contact rows on one rigid body span at most 6 directions, so 8
+strength rows contain 8 − 6 = 2 dependent combinations, held apart only by
+their compliance (~1e-6, sticking friction). The scaled Schur block of the 8
+rows had eigenvalues −1.4e-6 and 4.2e-5; E assembled in float32 was not SPD
+even when analysed in float64. The picked rows do not couple in A at all
+(s = 0); the dependence only appears in the Schur complement A_F. Earlier
+picks on the same scene were pairs of the two end contacts of one capsule
+(identical friction row along its axis, s = 0.999999), which fail the same
+way.
+
+What did not work:
+- Contact compliance 1e-9 -> 1e-4: the failing rows are friction rows.
+- Ignoring couplings s > 1 − 1e-4 in the strength score: still 10 failures
+  on MARV (the dependence is not pairwise), and it changed the terrain picks
+  (Helhest has pairs up to s = 0.999994 that factor fine).
+
+Hotfix (src/ostrich/optim/deflation.py, `RowDeflation.update`): if the
+factor fails for a world, that world drops its strength rows and is
+refactored with the joint/control rows only (= plain DPCR), via
+`wp.capture_if`, so it costs nothing when no factor fails. Terrain: 0
+fallbacks (bit-identical); tracked MARV: 25 fallbacks in 50 steps, no NaN.
+`strength_dropped` records which worlds fell back. No unit test forces the
+fallback yet.
+
+Also seen: where it does not fail, "+ 8 rows" is worse than plain DPCR on
+the tracked MARV (median relative residual 1e-2 vs 2e-4; p90 0.36 vs 0.02):
+nearly dependent strength rows that pass the factorization still make E
+badly conditioned.
+
+To do:
+- Fix it in the source instead of falling back: e.g. a selection rule that
+  works on the Schur complement (pivoted / rank-revealing Cholesky of A_SS
+  that skips a strength row whose pivot is below tol · E_jj, keeping it in F),
+  or a cap on contact rows per rigid cluster. The pivot test is also the
+  natural fix for the bad conditioning above.
+- Consider reducing duplicate contacts at the source (two end contacts of a
+  capsule line contact give the same friction row along the axis).
+- Add a test that forces the fallback (two duplicate contact rows).
+- In the write-up (§4.2): the strength rule's 2x2 argument holds in exact
+  arithmetic; in float32 it needs a guard against (near-)dependent rows.

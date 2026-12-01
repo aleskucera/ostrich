@@ -53,7 +53,7 @@ N_VEL_DRAWS = 4
 
 
 def make_engine(model, scene, linear, differentiable=False, tight=False, profiling=ProfilingConfig()):
-    kwargs = dict(linear=linear, profiling=profiling)
+    kwargs = dict(linear=linear, profiling=profiling, **scene.engine_overrides)
     if tight:
         kwargs.update(nr=TIGHT["nr"], linear=dataclasses.replace(linear, **TIGHT["tight_linear"]))
     return OstrichEngineConfig(**kwargs).create_engine(
@@ -71,11 +71,18 @@ def set_targets(model, control, scene, step, offset=None):
                             device=model.device))
 
 
+def driver_for(model, scene):
+    """Per-step poser of the scene's kinematic parts (MARV tracks); a no-op otherwise."""
+    return scene.make_driver(model) if scene.make_driver is not None else (lambda step: None)
+
+
 def rollout(model, engine, scene, buffer=None, offset=None, on_step=None):
     states = [model.state() for _ in range(scene.steps + 1)]
     newton.eval_fk(model, model.joint_q, model.joint_qd, states[0])
     control = model.control()
+    drive = driver_for(model, scene)
     for i in range(scene.steps):
+        drive(i)
         set_targets(model, control, scene, i, offset)
         states[i].clear_forces()
         engine.step(states[i], states[i + 1], control, model.collide(states[i]), scene.dt)
@@ -139,7 +146,9 @@ def forward_time(scene_name, num_worlds=1, samples=5, replays=20):
         states = rollout(model, engine, scene)
         control = model.control()
         engine.profiler.reset()                          # drop the rollout's records
+        drive = driver_for(model, scene)
         for i in at:
+            drive(i)
             set_targets(model, control, scene, i)
             contacts = model.collide(states[i])
             scratch = model.state()
@@ -161,8 +170,10 @@ def backward(engine, buffer, scene, T, vel_seed, dense=False):
     wp.copy(buffer.body_vel.grad[T], wp.array(vel_seed, dtype=wp.spatial_vector, device=engine.device))
     if dense:
         engine.cr_solver.solve = _dense_solve
+    drive = driver_for(engine.model, scene)
     try:
         for i in range(T - 1, -1, -1):
+            drive(i)                                     # joint_X_p of step i (not in the buffer)
             buffer.load_step(i, engine.data, engine.ostrich_contacts)
             engine.data.zero_gradients()
             engine.step_backward()

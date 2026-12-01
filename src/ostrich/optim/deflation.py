@@ -289,6 +289,25 @@ def _assemble_E_kernel(
 
 
 @wp.kernel
+def _any_failure_kernel(factor_failure: wp.array(dtype=wp.int32), any_failure: wp.array(dtype=wp.int32)):
+    w = wp.tid()
+    if factor_failure[w] != 0:
+        any_failure[0] = 1
+
+
+@wp.kernel
+def _drop_strength_rows_kernel(
+    n_fixed: int,
+    factor_failure: wp.array(dtype=wp.int32),
+    rows: wp.array(dtype=wp.int32, ndim=2),
+):
+    """Marks the strength slots of a world whose factor failed as unused (−1)."""
+    world_idx, a = wp.tid()
+    if a >= n_fixed and factor_failure[world_idx] != 0:
+        rows[world_idx, a] = -1
+
+
+@wp.kernel
 def _check_factor_kernel(
     L: wp.array(dtype=wp.float32, ndim=3),
     factor_failure: wp.array(dtype=wp.int32),
@@ -554,6 +573,9 @@ class RowDeflation:
             self.t = wp.zeros(shape_k, dtype=wp.float32)
             self.s = wp.zeros(shape_k, dtype=wp.float32)
             self.factor_failure = wp.zeros((dims.N_w,), dtype=wp.int32)
+            self.any_failure = wp.zeros((1,), dtype=wp.int32)
+            # 1 for a world whose strength rows were dropped in the last refactor (see update)
+            self.strength_dropped = wp.zeros((dims.N_w,), dtype=wp.int32)
         self._init_factorization(engine.device)
 
     # Bytes of shared memory kept free for what Warp and libmathdx need besides the tiles.
@@ -639,6 +661,21 @@ class RowDeflation:
                 wp.launch(_select_rows_kernel, dim=(dims.N_w, dims.N_c), inputs=[self.num_fixed_rows, self.score],
                           outputs=[self.rows], device=dev)
 
+        self._build_az()
+        self._factor(refactor)
+        if refactor and self.strength_rows > 0:
+            # Hotfix (2026-12-01, docs/deflation-study/to_do.md item 4): strength rows can make
+            # A_SS singular in float32 although each is fine alone (e.g. more than 6 contact rows
+            # on a robot that the joint/control rows make one rigid body). A world whose factor
+            # fails drops its strength rows and is refactored with the joint/control rows only.
+            self.any_failure.zero_()
+            wp.launch(_any_failure_kernel, dim=dims.N_w, inputs=[self.factor_failure], outputs=[self.any_failure],
+                      device=dev)
+            wp.capture_if(self.any_failure, on_true=self._drop_strength_rows_and_refactor)
+
+    def _build_az(self):
+        dims, dev = self.engine.dims, self.engine.device
+        J, bidx, mask, C, minv, Iinv = self._system_inputs()
         self.in_S.zero_()
         wp.launch(_mark_rows_kernel, dim=(dims.N_w, self.k), inputs=[self.rows], outputs=[self.in_S], device=dev)
         wp.launch(
@@ -646,7 +683,14 @@ class RowDeflation:
             inputs=[self.rows, J, bidx, mask, C, minv, Iinv, self.regularization],
             outputs=[self.AZt], device=dev,
         )
-        self._factor(refactor)
+
+    def _drop_strength_rows_and_refactor(self):
+        dims, dev = self.engine.dims, self.engine.device
+        wp.copy(self.strength_dropped, self.factor_failure)
+        wp.launch(_drop_strength_rows_kernel, dim=(dims.N_w, self.k), inputs=[self.num_fixed_rows, self.factor_failure],
+                  outputs=[self.rows], device=dev)
+        self._build_az()
+        self._factor(True)
 
     def _factor(self, refactor: bool):
         """L (if refactor), L⁻¹ and E⁻¹ for the current S and AZ."""
