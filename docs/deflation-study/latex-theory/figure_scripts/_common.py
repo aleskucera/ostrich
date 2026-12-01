@@ -6,6 +6,16 @@ from pathlib import Path
 FIGURES = Path(__file__).resolve().parents[1] / "figures"
 
 
+def variant_tick(name):
+    """Short multi-line tick label of an engine_dpcr.py variant or adjoint case name,
+    e.g. "DPCR + 8 rows, triangular" -> "DPCR\\n+8\\ntri."."""
+    for old, new in (("DPCR + 8 rows", "DPCR\n+8"), ("explicit", "expl."), ("triangular", "tri."),
+                     ("reused factor", "reused"), ("Jacobi PCR", "Jacobi\nPCR"), ("exact adjoint", "exact\nadjoint"),
+                     (", ", "\n")):
+        name = name.replace(old, new)
+    return name
+
+
 def save_fig(fig, script):
     """Save `fig` as figures/<stem of script>.pdf with the script path and git state in the PDF Subject."""
     script = Path(script).resolve()

@@ -1,0 +1,465 @@
+{
+ "provenance": "Parsed from the console output (3 significant digits) of the figure_scripts runs of 2026-12-01 on an RTX 3090 (cuda:0), W = 1, at 465ebbd+dirty: engine_iterations.py and engine_residual.py (second runs, the data of figures/engine_iterations.pdf and engine_residual.pdf), engine_adjoint.py, and engine_time.py rerun the same day after the global_blocked factorization (k = 312/320, MARV) replaced the per-column loop. Experiments: test_scripts/deflation/engine_dpcr.py. null = variant not applicable (triangular E^-1 on the MARV, k = 312). Times in ms; chain_fd errors are fractions (0.01 = 1%).",
+ "iterations": {
+  "terrain": {
+   "Jacobi PCR": {
+    "iters_p50": 16.0,
+    "at_cap": 0.912,
+    "step_iters_p50": 254.0,
+    "step_iters_mean": 241.0,
+    "newton": 15.3
+   },
+   "DPCR, explicit": {
+    "iters_p50": 14.0,
+    "at_cap": 0.45,
+    "step_iters_p50": 216.0,
+    "step_iters_mean": 186.0,
+    "newton": 15.3
+   },
+   "DPCR, triangular": {
+    "iters_p50": 15.0,
+    "at_cap": 0.492,
+    "step_iters_p50": 218.0,
+    "step_iters_mean": 189.0,
+    "newton": 15.3
+   },
+   "DPCR + 8 rows, explicit": {
+    "iters_p50": 6.0,
+    "at_cap": 0.0521,
+    "step_iters_p50": 97.5,
+    "step_iters_mean": 95.5,
+    "newton": 15.3
+   },
+   "DPCR + 8 rows, triangular": {
+    "iters_p50": 5.0,
+    "at_cap": 0.0326,
+    "step_iters_p50": 85.5,
+    "step_iters_mean": 88.1,
+    "newton": 15.3
+   }
+  },
+  "chain": {
+   "Jacobi PCR": {
+    "iters_p50": 16.0,
+    "at_cap": 1.0,
+    "step_iters_p50": 248.0,
+    "step_iters_mean": 214.0,
+    "newton": 13.4
+   },
+   "DPCR, explicit": {
+    "iters_p50": 16.0,
+    "at_cap": 0.91,
+    "step_iters_p50": 32.0,
+    "step_iters_mean": 31.4,
+    "newton": 2.09
+   },
+   "DPCR, triangular": {
+    "iters_p50": 8.5,
+    "at_cap": 0.5,
+    "step_iters_p50": 17.0,
+    "step_iters_mean": 17.0,
+    "newton": 2.0
+   },
+   "DPCR + 8 rows, explicit": {
+    "iters_p50": 16.0,
+    "at_cap": 0.851,
+    "step_iters_p50": 32.0,
+    "step_iters_mean": 29.5,
+    "newton": 2.09
+   },
+   "DPCR + 8 rows, triangular": {
+    "iters_p50": 8.5,
+    "at_cap": 0.5,
+    "step_iters_p50": 17.0,
+    "step_iters_mean": 17.0,
+    "newton": 2.0
+   }
+  },
+  "marv": {
+   "Jacobi PCR": {
+    "iters_p50": 16.0,
+    "at_cap": 1.0,
+    "step_iters_p50": 256.0,
+    "step_iters_mean": 256.0,
+    "newton": 16.0
+   },
+   "DPCR, explicit": {
+    "iters_p50": 16.0,
+    "at_cap": 0.749,
+    "step_iters_p50": 216.0,
+    "step_iters_mean": 207.0,
+    "newton": 15.8
+   },
+   "DPCR, triangular": null,
+   "DPCR + 8 rows, explicit": {
+    "iters_p50": 16.0,
+    "at_cap": 0.829,
+    "step_iters_p50": 227.0,
+    "step_iters_mean": 219.0,
+    "newton": 16.0
+   },
+   "DPCR + 8 rows, triangular": null
+  }
+ },
+ "residual": {
+  "terrain": {
+   "Jacobi PCR": {
+    "res_p50": 0.00986,
+    "res_p90": 0.0573,
+    "iters_p50": 16.0,
+    "at_cap": 0.912
+   },
+   "DPCR, explicit": {
+    "res_p50": 7.77e-06,
+    "res_p90": 0.00987,
+    "iters_p50": 15.0,
+    "at_cap": 0.466
+   },
+   "DPCR, triangular": {
+    "res_p50": 7.53e-06,
+    "res_p90": 0.00693,
+    "iters_p50": 15.0,
+    "at_cap": 0.476
+   },
+   "DPCR + 8 rows, explicit": {
+    "res_p50": 3.9e-06,
+    "res_p90": 2.81e-05,
+    "iters_p50": 6.0,
+    "at_cap": 0.134
+   },
+   "DPCR + 8 rows, triangular": {
+    "res_p50": 1.58e-06,
+    "res_p90": 7.32e-06,
+    "iters_p50": 5.0,
+    "at_cap": 0.0163
+   }
+  },
+  "chain": {
+   "Jacobi PCR": {
+    "res_p50": 0.153,
+    "res_p90": 0.331,
+    "iters_p50": 16.0,
+    "at_cap": 1.0
+   },
+   "DPCR, explicit": {
+    "res_p50": 0.000106,
+    "res_p90": 0.000303,
+    "iters_p50": 16.0,
+    "at_cap": 0.882
+   },
+   "DPCR, triangular": {
+    "res_p50": 1.57e-05,
+    "res_p90": 9.81e-05,
+    "iters_p50": 8.5,
+    "at_cap": 0.5
+   },
+   "DPCR + 8 rows, explicit": {
+    "res_p50": 0.000111,
+    "res_p90": 0.000256,
+    "iters_p50": 16.0,
+    "at_cap": 0.866
+   },
+   "DPCR + 8 rows, triangular": {
+    "res_p50": 1.91e-05,
+    "res_p90": 0.000105,
+    "iters_p50": 8.5,
+    "at_cap": 0.5
+   }
+  },
+  "marv": {
+   "Jacobi PCR": {
+    "res_p50": 0.298,
+    "res_p90": 0.649,
+    "iters_p50": 16.0,
+    "at_cap": 1.0
+   },
+   "DPCR, explicit": {
+    "res_p50": 0.000129,
+    "res_p90": 0.0217,
+    "iters_p50": 16.0,
+    "at_cap": 0.738
+   },
+   "DPCR, triangular": null,
+   "DPCR + 8 rows, explicit": {
+    "res_p50": 0.0185,
+    "res_p90": 0.408,
+    "iters_p50": 16.0,
+    "at_cap": 0.827
+   },
+   "DPCR + 8 rows, triangular": null
+  }
+ },
+ "time": {
+  "terrain": {
+   "Jacobi PCR": {
+    "newton": 16.0,
+    "step_total": 8.58,
+    "it_preconditioner": 0.00495,
+    "it_cr_solve": 0.464,
+    "it_linear_system": 0.034,
+    "step_preconditioner": 0.0792,
+    "step_cr_solve": 7.43,
+    "step_linear_system": 0.544
+   },
+   "DPCR, explicit": {
+    "newton": 16.0,
+    "step_total": 9.79,
+    "it_preconditioner": 0.0324,
+    "it_cr_solve": 0.522,
+    "it_linear_system": 0.0343,
+    "step_preconditioner": 0.518,
+    "step_cr_solve": 8.35,
+    "step_linear_system": 0.549
+   },
+   "DPCR, triangular": {
+    "newton": 16.0,
+    "step_total": 9.21,
+    "it_preconditioner": 0.0308,
+    "it_cr_solve": 0.487,
+    "it_linear_system": 0.0346,
+    "step_preconditioner": 0.493,
+    "step_cr_solve": 7.79,
+    "step_linear_system": 0.554
+   },
+   "DPCR + 8 rows, explicit": {
+    "newton": 16.0,
+    "step_total": 6.55,
+    "it_preconditioner": 0.0658,
+    "it_cr_solve": 0.287,
+    "it_linear_system": 0.0348,
+    "step_preconditioner": 1.05,
+    "step_cr_solve": 4.6,
+    "step_linear_system": 0.557
+   },
+   "DPCR + 8 rows, triangular": {
+    "newton": 16.0,
+    "step_total": 5.22,
+    "it_preconditioner": 0.059,
+    "it_cr_solve": 0.213,
+    "it_linear_system": 0.0351,
+    "step_preconditioner": 0.945,
+    "step_cr_solve": 3.41,
+    "step_linear_system": 0.562
+   }
+  },
+  "chain": {
+   "Jacobi PCR": {
+    "newton": 15.0,
+    "step_total": 8.12,
+    "it_preconditioner": 0.00494,
+    "it_cr_solve": 0.479,
+    "it_linear_system": 0.0299,
+    "step_preconditioner": 0.0733,
+    "step_cr_solve": 7.17,
+    "step_linear_system": 0.448
+   },
+   "DPCR, explicit": {
+    "newton": 2.0,
+    "step_total": 1.61,
+    "it_preconditioner": 0.0687,
+    "it_cr_solve": 0.635,
+    "it_linear_system": 0.0302,
+    "step_preconditioner": 0.137,
+    "step_cr_solve": 1.27,
+    "step_linear_system": 0.0604
+   },
+   "DPCR, triangular": {
+    "newton": 2.0,
+    "step_total": 1.21,
+    "it_preconditioner": 0.0548,
+    "it_cr_solve": 0.481,
+    "it_linear_system": 0.0307,
+    "step_preconditioner": 0.11,
+    "step_cr_solve": 0.962,
+    "step_linear_system": 0.0614
+   },
+   "DPCR + 8 rows, explicit": {
+    "newton": 2.0,
+    "step_total": 1.63,
+    "it_preconditioner": 0.0858,
+    "it_cr_solve": 0.61,
+    "it_linear_system": 0.0306,
+    "step_preconditioner": 0.172,
+    "step_cr_solve": 1.22,
+    "step_linear_system": 0.0613
+   },
+   "DPCR + 8 rows, triangular": {
+    "newton": 2.0,
+    "step_total": 1.32,
+    "it_preconditioner": 0.0701,
+    "it_cr_solve": 0.523,
+    "it_linear_system": 0.0305,
+    "step_preconditioner": 0.14,
+    "step_cr_solve": 1.05,
+    "step_linear_system": 0.0609
+   }
+  },
+  "marv": {
+   "Jacobi PCR": {
+    "newton": 16.0,
+    "step_total": 10.4,
+    "it_preconditioner": 0.0055,
+    "it_cr_solve": 0.569,
+    "it_linear_system": 0.044,
+    "step_preconditioner": 0.088,
+    "step_cr_solve": 9.1,
+    "step_linear_system": 0.704
+   },
+   "DPCR, explicit": {
+    "newton": 16.0,
+    "step_total": 34.7,
+    "it_preconditioner": 0.785,
+    "it_cr_solve": 1.3,
+    "it_linear_system": 0.0445,
+    "step_preconditioner": 12.6,
+    "step_cr_solve": 20.9,
+    "step_linear_system": 0.712
+   },
+   "DPCR, triangular": null,
+   "DPCR + 8 rows, explicit": {
+    "newton": 16.0,
+    "step_total": 46.4,
+    "it_preconditioner": 0.969,
+    "it_cr_solve": 1.86,
+    "it_linear_system": 0.0448,
+    "step_preconditioner": 15.5,
+    "step_cr_solve": 29.8,
+    "step_linear_system": 0.717
+   },
+   "DPCR + 8 rows, triangular": null
+  }
+ },
+ "adjoint": {
+  "terrain": {
+   "Jacobi PCR": {
+    "p50": 0.147,
+    "p90": 0.182,
+    "max": 0.199,
+    "over10": 0.875,
+    "n": 8.0
+   },
+   "DPCR, explicit": {
+    "p50": 0.0039,
+    "p90": 0.00845,
+    "max": 0.009,
+    "over10": 0.0,
+    "n": 8.0
+   },
+   "DPCR, explicit, reused factor": {
+    "p50": 0.00581,
+    "p90": 0.0427,
+    "max": 0.0435,
+    "over10": 0.0,
+    "n": 8.0
+   },
+   "DPCR, triangular": {
+    "p50": 0.00435,
+    "p90": 0.0088,
+    "max": 0.00955,
+    "over10": 0.0,
+    "n": 8.0
+   },
+   "DPCR, triangular, reused factor": {
+    "p50": 0.00538,
+    "p90": 0.0417,
+    "max": 0.0419,
+    "over10": 0.0,
+    "n": 8.0
+   }
+  },
+  "chain": {
+   "Jacobi PCR": {
+    "p50": 0.443,
+    "p90": 0.548,
+    "max": 0.578,
+    "over10": 1.0,
+    "n": 8.0
+   },
+   "DPCR, explicit": {
+    "p50": 0.000826,
+    "p90": 0.00215,
+    "max": 0.00364,
+    "over10": 0.0,
+    "n": 8.0
+   },
+   "DPCR, explicit, reused factor": {
+    "p50": 0.00418,
+    "p90": 0.0105,
+    "max": 0.014,
+    "over10": 0.0,
+    "n": 8.0
+   },
+   "DPCR, triangular": {
+    "p50": 7.04e-05,
+    "p90": 0.000117,
+    "max": 0.000124,
+    "over10": 0.0,
+    "n": 8.0
+   },
+   "DPCR, triangular, reused factor": {
+    "p50": 0.00189,
+    "p90": 0.00242,
+    "max": 0.00247,
+    "over10": 0.0,
+    "n": 8.0
+   }
+  },
+  "marv": {
+   "Jacobi PCR": {
+    "p50": 0.507,
+    "p90": 1.0,
+    "max": 1.23,
+    "over10": 1.0,
+    "n": 8.0
+   },
+   "DPCR, explicit": {
+    "p50": 0.232,
+    "p90": 0.368,
+    "max": 0.402,
+    "over10": 1.0,
+    "n": 8.0
+   },
+   "DPCR, explicit, reused factor": {
+    "p50": 0.343,
+    "p90": 1.19,
+    "max": 2.42,
+    "over10": 1.0,
+    "n": 8.0
+   },
+   "DPCR, triangular": null,
+   "DPCR, triangular, reused factor": null
+  }
+ },
+ "chain_fd": {
+  "Jacobi PCR": {
+   "n": 20,
+   "p50": 0.2878,
+   "max": 0.4928
+  },
+  "DPCR, explicit": {
+   "n": 20,
+   "p50": 0.0109,
+   "max": 0.0167
+  },
+  "DPCR, explicit, reused factor": {
+   "n": 20,
+   "p50": 0.0111,
+   "max": 0.0192
+  },
+  "DPCR, triangular": {
+   "n": 20,
+   "p50": 0.0102,
+   "max": 0.0167
+  },
+  "DPCR, triangular, reused factor": {
+   "n": 20,
+   "p50": 0.0102,
+   "max": 0.0182
+  },
+  "exact adjoint": {
+   "n": 20,
+   "p50": 0.0102,
+   "max": 0.0168
+  }
+ }
+}

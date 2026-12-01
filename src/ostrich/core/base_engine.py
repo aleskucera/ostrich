@@ -184,6 +184,7 @@ class OstrichEngineBase(SolverBase):
                 num_fixed_rows=self.dims.offset_n,
                 strength_rows=self.config.linear.deflation_strength_rows,
                 regularization=self.config.linear.regularization,
+                einv_mode=self.config.linear.deflation_einv,
             )
             self.preconditioner = DeflationPreconditioner(
                 self,

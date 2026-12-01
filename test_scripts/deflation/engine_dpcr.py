@@ -3,21 +3,27 @@
 Everything runs through the engine's own solver (linear.deflation in
 OstrichEngineConfig), on the scenes of engine_scenes.py. Variants:
 
-    Jacobi PCR            the engine today
-    DPCR                  joint/control rows eliminated, Jacobi on diag(A_F)
-    DPCR + 8 rows         also the 8 contact rows with the largest strength of connection
+    Jacobi PCR                  the engine today
+    DPCR, explicit|triangular   joint/control rows eliminated, Jacobi on diag(A_F); E⁻¹
+                                applied as a dense matrix or by triangular solves with the
+                                Cholesky factor (linear.deflation_einv)
+    DPCR + 8 rows, ...          also the 8 contact rows with the largest strength of connection
 
-forward_budget   (Fig. 2)  production budget (cap 16): PCR iterations used, share at the
-                           cap, relative residual ‖b − A x‖/‖b‖ reached, Newton iterations
-                           per step. Newton solves of the last 80% of steps.
-forward_time     (Fig. 3)  GPU time per Newton iteration from the engine's per-component
-                           profiler (CUDA graph, one step per replay): the preconditioner
-                           phase (for DPCR: row selection, A Z, Cholesky, E⁻¹, diag(A_F))
-                           and the PCR solve, at states sampled along the rollout.
+A triangular variant is reported as None where its tile kernel does not fit (marv, k = 312).
+
+forward_budget   (Fig. 2)  production budget (cap 16): PCR iterations used per Newton solve
+                           and per time step, share at the cap, relative residual
+                           ‖b − A x‖/‖b‖ reached, Newton iterations per step. Newton solves
+                           of the last 80% of steps.
+forward_time     (Fig. 3)  GPU time per Newton iteration and per time step, at states sampled
+                           along the rollout: the preconditioner phase (for DPCR: row
+                           selection, A Z, Cholesky, L⁻¹ [, E⁻¹], diag(A_F)) and the PCR solve
+                           from the engine's per-component profiler, counting only the Newton
+                           iterations the production step runs, and the whole engine.step.
 adjoint_errors   (Fig. 4)  relative error of trajectory gradients against the same backward
                            pass with dense float64 adjoint solves. Adjoint variants: Jacobi
-                           PCR, DPCR (A_SS refactored at the saved state), DPCR reusing the
-                           forward factor (adjoint.reuse_deflation_factor).
+                           PCR; DPCR (explicit / triangular E⁻¹), A_SS refactored at the saved
+                           state or the forward factor reused (adjoint.reuse_deflation_factor).
 adjoint_fd       (Fig. 4)  chain only: step-summed gradients against central finite
                            differences, tight forward pass.
 
@@ -38,14 +44,19 @@ import warp as wp
 from ostrich import LoggingConfig, OstrichEngineConfig
 from ostrich.core.engine_config import (LinearSolverConfig, NewtonRaphsonConfig,
                                         ProfilingConfig)
+from ostrich.profiling.engine_profiler import EngineProfiler
 from ostrich.simulation.trajectory_buffer import TrajectoryBuffer
 from test_scripts.deflation.adjoint_trajectory import dense_system
 from test_scripts.deflation.engine_scenes import SCENES
 
 VARIANTS = {
     "Jacobi PCR": LinearSolverConfig(),
-    "DPCR": LinearSolverConfig(deflation="joint_control"),
-    "DPCR + 8 rows": LinearSolverConfig(deflation="joint_control", deflation_strength_rows=8),
+    "DPCR, explicit": LinearSolverConfig(deflation="joint_control", deflation_einv="explicit"),
+    "DPCR, triangular": LinearSolverConfig(deflation="joint_control", deflation_einv="triangular"),
+    "DPCR + 8 rows, explicit": LinearSolverConfig(deflation="joint_control", deflation_strength_rows=8,
+                                                  deflation_einv="explicit"),
+    "DPCR + 8 rows, triangular": LinearSolverConfig(deflation="joint_control", deflation_strength_rows=8,
+                                                    deflation_einv="triangular"),
 }
 TIGHT = dict(nr=NewtonRaphsonConfig(max_iters=20), tight_linear=dict(max_iters=200, tol=1e-8, atol=1e-8))
 HELD_OUT = 0.2                     # drop the first 20% of steps (landing), as the study's held-out split
@@ -59,6 +70,17 @@ def make_engine(model, scene, linear, differentiable=False, tight=False, profili
     return OstrichEngineConfig(**kwargs).create_engine(
         model=model, sim_steps=scene.steps, logging_config=LoggingConfig(),
         differentiable_simulation=differentiable)
+
+
+def make_engine_if_applicable(model, scene, linear, **kwargs):
+    """make_engine, or None where the variant does not apply: triangular E⁻¹ needs the tile
+    solve kernel, which k x k + k floats of shared memory must fit (not marv, k = 312)."""
+    try:
+        return make_engine(model, scene, linear, **kwargs)
+    except ValueError:
+        if linear.deflation_einv != "triangular":
+            raise
+        return None
 
 
 def set_targets(model, control, scene, step, offset=None):
@@ -115,10 +137,17 @@ class NewtonSolveRecorder:
 
 
 def forward_budget(scene_name):
+    """Per variant (None where it does not apply), over the Newton solves of the last 80% of
+    steps: PCR iterations per Newton solve (p50, share at the cap), relative residual (p50,
+    p90), Newton iterations per step (mean), and PCR iterations per time step, i.e. summed
+    over the step's Newton solves (p50, mean)."""
     scene = SCENES[scene_name]
     model, out = scene.build(1), {}
     for name, linear in VARIANTS.items():
-        engine = make_engine(model, scene, linear)
+        engine = make_engine_if_applicable(model, scene, linear)
+        if engine is None:
+            out[name] = None
+            continue
         rec, newton_its = NewtonSolveRecorder(engine), []
 
         def on_step(i):
@@ -128,37 +157,83 @@ def forward_budget(scene_name):
         rollout(model, engine, scene, on_step=on_step)
         first = int(HELD_OUT * scene.steps)
         r = np.array([(it, res) for step, it, res in rec.records if step >= first])
+        per_step = np.array([sum(it for s, it, _ in rec.records if s == step) for step in range(first, scene.steps)])
         out[name] = dict(iters_p50=float(np.median(r[:, 0])), at_cap=float(np.mean(r[:, 0] >= linear.max_iters)),
                          res_p50=float(np.median(r[:, 1])), res_p90=float(np.percentile(r[:, 1], 90)),
-                         newton_mean=float(np.mean(newton_its[first:])), solves=len(r))
+                         newton_mean=float(np.mean(newton_its[first:])), solves=len(r),
+                         step_iters_p50=float(np.median(per_step)), step_iters_mean=float(np.mean(per_step)))
     return out
 
 
 # ---------------------------------------------------------------- Fig. 3: GPU time
 
-def forward_time(scene_name, num_worlds=1, samples=5, replays=20):
-    """Median ms per Newton iteration of the preconditioner phase and the PCR solve."""
+TIMED_PHASES = ("preconditioner", "cr_solve", "linear_system")
+
+
+def _graph_ms(graph, replays):
+    """Mean ms per replay of `graph`: `replays` warm-up replays (the GPU clock ramps up),
+    then `replays` timed ones between two CUDA events."""
+    for _ in range(replays):
+        wp.capture_launch(graph)
+    start, end = wp.Event(enable_timing=True), wp.Event(enable_timing=True)
+    wp.record_event(start)
+    for _ in range(replays):
+        wp.capture_launch(graph)
+    wp.record_event(end)
+    wp.synchronize_event(end)
+    return wp.get_event_elapsed_time(start, end) / replays
+
+
+def forward_time(scene_name, num_worlds=1, samples=5, replays=20, step_replays=100):
+    """GPU time per Newton iteration and per time step, median over `samples` states along
+    the rollout (None for a variant that does not apply). At each state:
+
+        newton           Newton iterations n of the production step (capture_while, early exit)
+        step_total       ms of that whole engine.step (CUDA graph, CUDA events)
+        it_<phase>       ms per Newton iteration of preconditioner / cr_solve / linear_system:
+                         per_component profiler (fixed unroll), only the first n unrolled
+                         iterations counted, averaged over them
+        step_<phase>     the same summed over the n iterations (= n * it_<phase>)
+
+    Each graph gets as many warm-up replays as timed ones."""
     scene = SCENES[scene_name]
     model, out = scene.build(num_worlds), {}
     at = sorted({int(f * (scene.steps - 1)) for f in np.linspace(HELD_OUT, 1.0, samples)})
     for name, linear in VARIANTS.items():
-        engine = make_engine(model, scene, linear, profiling=ProfilingConfig(mode="per_component"))
+        engine = make_engine_if_applicable(model, scene, linear, profiling=ProfilingConfig(mode="per_component"))
+        if engine is None:
+            out[name] = None
+            continue
         states = rollout(model, engine, scene)
         control = model.control()
-        engine.profiler.reset()                          # drop the rollout's records
+        prof = engine.profiler
+        prof_off = EngineProfiler("off", prof.n_iters, engine.device)
         drive = driver_for(model, scene)
+        rows = []
         for i in at:
             drive(i)
             set_targets(model, control, scene, i)
             contacts = model.collide(states[i])
             scratch = model.state()
+            engine.profiler = prof_off                   # production step: capture_while, no events
+            with wp.ScopedCapture() as capture:
+                engine.step(states[i], scratch, control, contacts, scene.dt)
+            engine.profiler = prof
+            step_total = _graph_ms(capture.graph, step_replays)
+            n = int(engine.data.iter_count.numpy()[0])
             with wp.ScopedCapture() as capture:
                 engine.step(states[i], scratch, control, contacts, scene.dt)
             for _ in range(replays):
                 wp.capture_launch(capture.graph)
-                engine.profiler.collect()
-        summary = engine.profiler.summary()
-        out[name] = {phase: summary[phase]["p50_ms"] for phase in ("preconditioner", "cr_solve", "linear_system")}
+            prof.reset()
+            for _ in range(replays):
+                wp.capture_launch(capture.graph)
+                prof.collect(num_slots=n)
+            summary = prof.summary()
+            per_it = {p: summary[p]["mean_ms"] for p in TIMED_PHASES}
+            rows.append(dict(newton=n, step_total=step_total, **{f"it_{p}": v for p, v in per_it.items()},
+                             **{f"step_{p}": n * v for p, v in per_it.items()}))
+        out[name] = {key: float(np.median([r[key] for r in rows])) for key in rows[0]}
     return out
 
 
@@ -198,16 +273,28 @@ def _with_reuse(engine, reuse):
     engine.config = dataclasses.replace(engine.config, adjoint=adjoint)
 
 
+def _adjoint_cases():
+    """(name, linear config, reuse forward factor) of the adjoint experiments: Jacobi PCR and
+    DPCR on the joint/control rows, E⁻¹ explicit or triangular, A_SS refactored or reused."""
+    cases = [("Jacobi PCR", VARIANTS["Jacobi PCR"], False)]
+    for einv in ("explicit", "triangular"):
+        cases += [(f"DPCR, {einv}", VARIANTS[f"DPCR, {einv}"], False),
+                  (f"DPCR, {einv}, reused factor", VARIANTS[f"DPCR, {einv}"], True)]
+    return cases
+
+
 def adjoint_errors(scene_name, ends=None):
-    """Relative gradient error vs. dense adjoint solves, per adjoint variant."""
+    """Relative gradient error vs. dense adjoint solves, per adjoint variant (None where it
+    does not apply)."""
     scene = SCENES[scene_name]
     model = scene.build(1)
     ends = ends or (scene.steps // 2, scene.steps)
-    cases = [("Jacobi PCR", VARIANTS["Jacobi PCR"], False), ("DPCR", VARIANTS["DPCR"], False),
-             ("DPCR, reused factor", VARIANTS["DPCR"], True)]
     out = {}
-    for name, linear, reuse in cases:
-        engine = make_engine(model, scene, linear, differentiable=True)
+    for name, linear, reuse in _adjoint_cases():
+        engine = make_engine_if_applicable(model, scene, linear, differentiable=True)
+        if engine is None:
+            out[name] = None
+            continue
         buffer = TrajectoryBuffer(data=engine.data, contacts=engine.ostrich_contacts, dims=engine.dims,
                                   num_steps=scene.steps, device=model.device)
         rollout(model, engine, scene, buffer)
@@ -253,8 +340,7 @@ def adjoint_fd(ends=(5, 10, 20, 30, 40), eps=(1e-2, 1e-3), max_spread=0.45):
     usable = [key for key in fd[eps[0]] if np.linalg.norm(fd[eps[0]][key]) > 0
               and np.linalg.norm(fd[eps[1]][key] - fd[eps[0]][key]) / np.linalg.norm(fd[eps[0]][key]) < max_spread]
 
-    cases = [("Jacobi PCR", VARIANTS["Jacobi PCR"], False), ("DPCR", VARIANTS["DPCR"], False),
-             ("DPCR, reused factor", VARIANTS["DPCR"], True), ("exact adjoint", VARIANTS["Jacobi PCR"], None)]
+    cases = _adjoint_cases() + [("exact adjoint", VARIANTS["Jacobi PCR"], None)]
     out = {}
     for name, linear, reuse in cases:
         engine = make_engine(model, scene, linear, differentiable=True, tight=True)
@@ -293,7 +379,7 @@ def main():
             result = {k: dict(n=len(v), p50=float(np.median(v)), max=float(v.max())) for k, v in adjoint_fd().items()}
     print(f"\n{args.experiment} / {args.scene}")
     for name, row in result.items():
-        print(f"  {name:22s} " + "  ".join(f"{k} {v:.3g}" for k, v in row.items()))
+        print(f"  {name:32s} " + ("n/a" if row is None else "  ".join(f"{k} {v:.3g}" for k, v in row.items())))
 
 
 if __name__ == "__main__":

@@ -167,12 +167,16 @@ class EngineProfiler:
         wp.record_event(self._events[boundary_idx][slot_idx])
         self._boundary_recorded[boundary_idx] = True
 
-    def collect(self):
+    def collect(self, num_slots: Optional[int] = None):
         """Sync events and accumulate one replay's per-phase elapsed times.
 
         Call after every ``wp.capture_launch`` whose execution should be
         counted. Synchronizes only the boundary events, so it is cheap
         relative to ``wp.synchronize()``.
+
+        ``num_slots`` (per_component) counts only the first ``num_slots``
+        unrolled NR iterations, e.g. the number a converging (capture_while)
+        step would run; default: all slots.
         """
         if not self._enabled:
             return
@@ -192,7 +196,7 @@ class EngineProfiler:
             if not (self._boundary_recorded[p_idx] and self._boundary_recorded[p_idx + 1]):
                 continue
             stats = self._stats[phase]
-            for s in range(self._slots):
+            for s in range(self._slots if num_slots is None else min(num_slots, self._slots)):
                 ms = wp.get_event_elapsed_time(
                     self._events[p_idx][s],
                     self._events[p_idx + 1][s],

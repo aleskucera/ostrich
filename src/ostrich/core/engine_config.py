@@ -144,6 +144,9 @@ class LinearSolverConfig:
     deflation_strength_rows: int = 0
     # Jacobi diagonal under deflation: "schur" = diag(A_F), "full" = diag(A).
     deflation_jacobi: str = "schur"
+    # How E⁻¹ = A_SS⁻¹ is applied: "triangular" (solves with the Cholesky factor),
+    # "explicit" (dense E⁻¹), or "auto" = triangular where its tile kernel fits.
+    deflation_einv: str = "auto"
 
     def __post_init__(self):
         if self.max_iters < 1:
@@ -175,6 +178,11 @@ class LinearSolverConfig:
             raise ValueError(
                 "linear.deflation_jacobi must be 'schur' | 'full', "
                 f"got {self.deflation_jacobi!r}"
+            )
+        if self.deflation_einv not in ("auto", "explicit", "triangular"):
+            raise ValueError(
+                "linear.deflation_einv must be 'auto' | 'explicit' | 'triangular', "
+                f"got {self.deflation_einv!r}"
             )
         if self.deflation != "none" and self.preconditioner_type != "jacobi":
             raise ValueError("linear.deflation requires linear.preconditioner_type='jacobi'")

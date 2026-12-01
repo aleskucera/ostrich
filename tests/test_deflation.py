@@ -152,6 +152,7 @@ def test_tile_factorization_matches_loop(model, strength_rows):
     if df.factor_mode == "loop":
         pytest.skip("no tile factorization on this device (CPU, no libmathdx, or too little shared memory)")
     results = {}
+    df.einv_mode = "explicit"                                    # so that E⁻¹ is built
     for mode in (df.factor_mode, "loop"):
         df.factor_mode = mode
         df.update()
@@ -162,6 +163,98 @@ def test_tile_factorization_matches_loop(model, strength_rows):
     for n in ("L", "Linv", "Einv"):
         np.testing.assert_allclose(np.tril(tile[n]) if n == "L" else tile[n],
                                    np.tril(loop[n]) if n == "L" else loop[n], rtol=1e-4, atol=1e-5, err_msg=n)
+
+
+def _force_factor_mode(df, mode):
+    """Rebuild the factorization setup of `df` with factor_mode `mode`. "tile_blocked" is
+    forced by a shared-memory margin that leaves room for 1.5 k x k tiles, "global_blocked"
+    by one that leaves just less than one k x k tile."""
+    dev = df.engine.device
+    if mode == "loop":
+        df.factor_mode = "loop"
+        return
+    room = {"tile": 8 * df.k * df.k + 4 * df.k, "tile_blocked": 6 * df.k * df.k, "global_blocked": 4 * df.k * df.k - 4}
+    df._SMEM_MARGIN = dev.max_shared_memory_per_block - room[mode]
+    df._init_factorization(dev)
+    assert df.factor_mode == mode
+    assert df.einv_mode == ("explicit" if mode == "global_blocked" else "triangular")
+
+
+@pytest.mark.parametrize("strength_rows", [0, 4])
+@pytest.mark.parametrize("factor_mode", ["tile", "tile_blocked", "loop"])
+def test_triangular_solve_matches_explicit_and_dense(model, strength_rows, factor_mode):
+    """E⁻¹ t by triangular solves with L (einv_mode "triangular") against the explicit E⁻¹
+    and a dense float64 solve, for the L of every factor mode, refactored and reused."""
+    engine = make_engine(model, 10, LinearSolverConfig(deflation="joint_control",
+                                                       deflation_strength_rows=strength_rows))
+    rollout(model, engine, 10)
+    df = engine.deflation
+    if df.einv_mode != "triangular":
+        pytest.skip("no tile triangular solve on this device (CPU, no libmathdx, or too little shared memory)")
+    _force_factor_mode(df, factor_mode)
+
+    t = np.random.default_rng(1).standard_normal((1, df.k)).astype(np.float32)
+    t_wp = wp.array(t, dtype=wp.float32, device=engine.device)
+    s = {}
+    for mode, refactor in (("explicit", True), ("triangular", True), ("triangular", False)):
+        df.einv_mode = mode
+        df.update(refactor=refactor)
+        assert int(df.factor_failure.numpy().max()) == 0
+        s[mode, refactor] = df._solve_rows(t_wp).numpy()[0].astype(np.float64)
+
+    rows, AZt = df.rows.numpy()[0], df.AZt.numpy()[0].astype(np.float64)
+    mask = engine.data.constr_active_mask.full.numpy()[0]
+    used = (rows >= 0) & (mask[np.maximum(rows, 0)] > 0)
+    assert used.any() and (strength_rows == 0 or used[df.num_fixed_rows:].any())
+    E = np.eye(df.k)                                             # identity on unused slots, as _E_entry
+    for a in np.nonzero(used)[0]:
+        for b in np.nonzero(used)[0]:
+            E[a, b] = AZt[b, rows[a]]
+    s_ref = np.linalg.solve(E, t[0].astype(np.float64))
+    for key, v in s.items():
+        err = np.linalg.norm(v - s_ref) / np.linalg.norm(s_ref)
+        assert err < 1e-4, f"{key}: rel. error vs dense solve {err:.1e}"
+    np.testing.assert_allclose(s["triangular", False], s["triangular", True], rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("strength_rows", [0, 4])
+def test_global_blocked_matches_loop(model, strength_rows):
+    """The blocked factorization from global memory (k too large for a k x k tile, forced here
+    on a small k) gives the L, L⁻¹ and E⁻¹ of the per-column loop, refactored and reused."""
+    engine = make_engine(model, 10, LinearSolverConfig(deflation="joint_control",
+                                                       deflation_strength_rows=strength_rows))
+    rollout(model, engine, 10)
+    df = engine.deflation
+    if df.factor_mode == "loop":
+        pytest.skip("no tile factorization on this device (CPU, no libmathdx, or too little shared memory)")
+    _force_factor_mode(df, "global_blocked")
+    assert df.k // df._block >= 2, "the test needs more than one block"
+    results = {}
+    for mode, refactor in (("loop", True), ("global_blocked", True), ("global_blocked", False)):
+        df.factor_mode = mode
+        df.update(refactor=refactor)
+        assert int(df.factor_failure.numpy().max()) == 0
+        results[mode, refactor] = {n: np.tril(getattr(df, n).numpy()) for n in ("L", "Linv")}
+        results[mode, refactor]["Einv"] = df.Einv.numpy().copy()
+    loop = results.pop(("loop", True))
+    for key, r in results.items():
+        for n in ("L", "Linv", "Einv"):
+            np.testing.assert_allclose(r[n], loop[n], rtol=1e-4, atol=1e-5, err_msg=f"{key} {n}")
+
+
+def test_einv_mode_from_config(model):
+    """linear.deflation_einv selects RowDeflation.einv_mode; "auto" keeps the device default."""
+    auto = make_engine(model, 2, LinearSolverConfig(deflation="joint_control")).deflation.einv_mode
+    assert auto in ("explicit", "triangular")
+    for mode in ("explicit", "triangular"):
+        linear = LinearSolverConfig(deflation="joint_control", deflation_einv=mode)
+        if mode == "triangular" and auto == "explicit":
+            with pytest.raises(ValueError):
+                make_engine(model, 2, linear)
+        else:
+            assert make_engine(model, 2, linear).deflation.einv_mode == mode
+    with pytest.raises(ValueError):
+        LinearSolverConfig(deflation="joint_control", deflation_einv="inverse")
 
 
 @pytest.mark.skipif(not wp.get_device("cuda:0").is_cuda if wp.get_cuda_device_count() else True,
