@@ -184,31 +184,33 @@ matrix $\mathbf{A}$ \citep[eq.~(18)]{kucera2026ostrich}.
 \paragraph{The adjoint step in ostrich today.}
 Let $\mathbf{f}$ be the gradient of the loss with respect to the new body
 velocities (including the contribution through the poses). The engine
-computes the gradient $\mathbf{w}_u$ handed to the previous step in three
+computes the gradient $\mathbf{w}_{\mathrm{dyn}}$ handed to the previous step in three
 steps:
 \begin{equation}
   \mathbf{d} = \tilde{\mathbf{M}}^{-1}\mathbf{f}, \qquad
-  \mathbf{A}\mathbf{w} = \mathbf{J}\mathbf{d} \;\;\text{(PCR)}, \qquad
-  \mathbf{w}_u = \mathbf{d} - \tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w} .
+  \mathbf{A}\mathbf{w}_{\mathrm{con}} = \mathbf{J}\mathbf{d} \;\;\text{(PCR)}, \qquad
+  \mathbf{w}_{\mathrm{dyn}} = \mathbf{d} - \tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w}_{\mathrm{con}} .
   \label{eq:adjoint-pcr}
 \end{equation}
 Here $\mathbf{d}$ is the response of the bodies without constraints, and
-$\mathbf{w}$ is the constraint part of the adjoint, solved by PCR with the
-same tolerance and iteration cap as the forward solve. The last step is
-fragile. When a body is held firmly by stiff joints or sticking contacts,
-the constraints absorb almost all of $\mathbf{f}$. Then $\mathbf{w}_u$ is
+$\mathbf{w}_{\mathrm{con}}$ is the constraint part of the adjoint (one entry per
+constraint row), solved by PCR with the
+same tolerance and iteration cap as the forward solve;
+$\mathbf{w}_{\mathrm{dyn}}$ is the body (dynamics) part, $6$ entries per
+body. The last step is fragile. When a body is held firmly by stiff joints or sticking contacts,
+the constraints absorb almost all of $\mathbf{f}$. Then $\mathbf{w}_{\mathrm{dyn}}$ is
 small, but it is computed as the difference of two large, nearly equal
-vectors, so a relative error in $\mathbf{w}$ is amplified (catastrophic
+vectors, so a relative error in $\mathbf{w}_{\mathrm{con}}$ is amplified (catastrophic
 cancellation). For one body of mass $m$ and one constraint row with
-$J = 1$ and compliance $c$, a relative error $\varepsilon$ in $w$ gives
-the relative error $\varepsilon/(mc)$ in $w_u$. The amplification is the
+$J = 1$ and compliance $c$, a relative error $\varepsilon$ in $w_{\mathrm{con}}$ gives
+the relative error $\varepsilon/(mc)$ in $w_{\mathrm{dyn}}$. The amplification is the
 ratio of the constraint stiffness $1/c$ to the inertia $m$. A more accurate
-solve for $\mathbf{w}$ reduces $\varepsilon$, but the amplification stays.
+solve for $\mathbf{w}_{\mathrm{con}}$ reduces $\varepsilon$, but the amplification stays.
 
 \paragraph{The adjoint step in body space.}
 Writing \eqref{eq:adjoint-pcr} as one formula gives
 \begin{equation*}
-  \mathbf{w}_u = \left(\tilde{\mathbf{M}}^{-1} - \tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{A}^{-1}\mathbf{J}\tilde{\mathbf{M}}^{-1}\right)\mathbf{f} .
+  \mathbf{w}_{\mathrm{dyn}} = \left(\tilde{\mathbf{M}}^{-1} - \tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{A}^{-1}\mathbf{J}\tilde{\mathbf{M}}^{-1}\right)\mathbf{f} .
 \end{equation*}
 The bracket is the right-hand side of the Woodbury identity with
 $\mathbf{B} = \tilde{\mathbf{M}}$, $\mathbf{U} = \mathbf{J}^\top$,
@@ -216,12 +218,12 @@ $\mathbf{D} = \mathbf{C}^{-1}$ and $\mathbf{V} = \mathbf{J}$, i.e.\ the
 identity of Section~\ref{sec:woodbury} used in the other direction, with
 $\tilde{\mathbf{M}}$ as the easy matrix. Hence
 \begin{equation}
-  \mathbf{K}\mathbf{w}_u = \mathbf{f}, \qquad
-  \mathbf{w} = \mathbf{C}^{-1}\mathbf{J}\mathbf{w}_u ,
+  \mathbf{K}\mathbf{w}_{\mathrm{dyn}} = \mathbf{f}, \qquad
+  \mathbf{w}_{\mathrm{con}} = \mathbf{C}^{-1}\mathbf{J}\mathbf{w}_{\mathrm{dyn}} ,
   \label{eq:adjoint-body}
 \end{equation}
 where the second formula follows from
-$\mathbf{C}\mathbf{w} = \mathbf{J}\mathbf{d} - \mathbf{J}\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w} = \mathbf{J}\mathbf{w}_u$.
+$\mathbf{C}\mathbf{w}_{\mathrm{con}} = \mathbf{J}\mathbf{d} - \mathbf{J}\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w}_{\mathrm{con}} = \mathbf{J}\mathbf{w}_{\mathrm{dyn}}$.
 Nothing is subtracted: a firmly held body contributes a large stiffness to
 $\mathbf{K}$, so $\mathbf{K}^{-1}\mathbf{f}$ comes out small directly. The
 adjoint step also costs almost nothing. The forward solve has already
@@ -234,7 +236,7 @@ recorded time step we take the matrix of its last Newton iteration
 ($25$ steps per scene) and $8$ random loss gradients $\mathbf{f}$ on all
 bodies. All solvers run in single precision and are compared against a
 dense solve in double precision. Table~\ref{tab:adjoint-accuracy} shows
-the relative error of $\mathbf{w}_u$.
+the relative error of $\mathbf{w}_{\mathrm{dyn}}$.
 
 % Data: step 2d of the deflation study (docs/deflation-study/deflation_ab.md,
 % "Adjoint accuracy"; test_scripts/deflation/adjoint_accuracy.py), measured
@@ -253,11 +255,11 @@ the relative error of $\mathbf{w}_u$.
     PCR Jacobi, tol $10^{-5}$, cap $16$ & $5 \cdot 10^{-2}$ & $0.57$ & $42\%$ & $4 \cdot 10^{-2}$ & $0.16$ & $22\%$ \\
     PCR Jacobi, tol $10^{-3}$, cap $26$ & $4 \cdot 10^{-2}$ & $0.46$ & $39\%$ & $8 \cdot 10^{-3}$ & $6 \cdot 10^{-2}$ & $3\%$ \\
     PCR joint/control, tol $10^{-5}$, cap $16$ & $6 \cdot 10^{-3}$ & $0.15$ & $14\%$ & $1 \cdot 10^{-4}$ & $8 \cdot 10^{-3}$ & $0.5\%$ \\
-    Body-space $\mathbf{w}$, then \eqref{eq:adjoint-pcr} & $0.14$ & $2.1$ & $51\%$ & $1 \cdot 10^{-3}$ & $0.28$ & $18\%$ \\
+    Body-space $\mathbf{w}_{\mathrm{con}}$, then \eqref{eq:adjoint-pcr} & $0.14$ & $2.1$ & $51\%$ & $1 \cdot 10^{-3}$ & $0.28$ & $18\%$ \\
     Body space, \eqref{eq:adjoint-body} & $\mathbf{2 \cdot 10^{-4}}$ & $\mathbf{2 \cdot 10^{-3}}$ & $\mathbf{0\%}$ & $\mathbf{3 \cdot 10^{-6}}$ & $\mathbf{4 \cdot 10^{-4}}$ & $\mathbf{0\%}$ \\
     \bottomrule
   \end{tabular}
-  \caption{Relative error of the gradient $\mathbf{w}_u$ after one adjoint
+  \caption{Relative error of the gradient $\mathbf{w}_{\mathrm{dyn}}$ after one adjoint
     step, single precision, $25$ time steps $\times$ $8$ random loss
     gradients per scene: median (p50), 90th percentile (p90) and share of
     draws with more than $10\%$ error. The first two rows are the ostrich
@@ -268,17 +270,17 @@ the relative error of $\mathbf{w}_u$.
 With PCR, as ostrich uses it today, the gradient of one step is often
 substantially wrong. In the obstacle scene about $40\%$ of the draws have
 more than $10\%$ error, and the worst cosine between the computed and the
-exact $\mathbf{w}_u$ is $0.61$ to $0.72$. The terrain scene is milder.
+exact $\mathbf{w}_{\mathrm{dyn}}$ is $0.61$ to $0.72$. The terrain scene is milder.
 Joint/control deflation (Section~\ref{sec:z-joint-control}) helps, but
 does not remove the large errors. The fourth row isolates the cause. It
-solves for $\mathbf{w}$ accurately in body space (relative error about
+solves for $\mathbf{w}_{\mathrm{con}}$ accurately in body space (relative error about
 $3 \cdot 10^{-3}$) but keeps the subtraction of \eqref{eq:adjoint-pcr}, and
 it is the worst row: in the worst case the gradient even points the wrong
 way (cosine $-0.51$). The subtraction amplifies the relative error of
-$\mathbf{w}$ by a factor of about $20$ to $60$ in the recorded systems, so
+$\mathbf{w}_{\mathrm{con}}$ by a factor of about $20$ to $60$ in the recorded systems, so
 the accuracy is limited by the inexact solve and this amplification
 together, not by the solver alone.
-% Amplification ‖M⁻¹Jᵀw‖/‖w_u‖, p50–p90 over both scenes (current dataset):
+% Amplification ‖M⁻¹Jᵀw_con‖/‖w_dyn‖, p50–p90 over both scenes (current dataset):
 % test_scripts/deflation/adjoint_hybrid.py, see research_findings.md.
 The body-space adjoint \eqref{eq:adjoint-body} has at most $0.5\%$ error on
 every draw and a worst cosine of $1.0000$. Together with

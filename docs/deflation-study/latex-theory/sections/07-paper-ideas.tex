@@ -68,12 +68,15 @@ two or three scenes; RA-L or IROS with scenes where body space loses.
 \paragraph{Idea.}
 A differentiable simulator that eliminates the velocities and solves for
 the constraint forces computes the gradient carried to the previous step
-as $\mathbf{w}_u = \mathbf{d} - \tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w}$
-\eqref{eq:adjoint-pcr}. If the solve for $\mathbf{w}$ stops with the
-residual $\mathbf{r} = \mathbf{J}\mathbf{d} - \mathbf{A}\mathbf{w}$, the
+as $\mathbf{w}_{\mathrm{dyn}} = \mathbf{d} - \tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w}_{\mathrm{con}}$
+\eqref{eq:adjoint-pcr}. If the solve for $\mathbf{w}_{\mathrm{con}}$ stops with the
+residual $\mathbf{r} = \mathbf{J}\mathbf{d} - \mathbf{A}\mathbf{w}_{\mathrm{con}}$, the
+error of $\mathbf{w}_{\mathrm{con}}$ is
+$\delta\mathbf{w}_{\mathrm{con}} = -\mathbf{A}^{-1}\mathbf{r}$, and the
 error of the computed gradient is exactly
 \begin{equation}
-  \delta\mathbf{w}_u
+  \delta\mathbf{w}_{\mathrm{dyn}}
+  = -\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\delta\mathbf{w}_{\mathrm{con}}
   = \tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{A}^{-1}\mathbf{r}
   = \mathbf{K}^{-1}\mathbf{J}^\top\mathbf{C}^{-1}\mathbf{r} ,
   \label{eq:adjoint-error}
@@ -101,9 +104,9 @@ There are two ways to do it:
     which gives the same matrix as
     $\mathbf{A}_F = \mathbf{J}_F\hat{\mathbf{M}}^{-1}\mathbf{J}_F^\top + \mathbf{C}_F$
     by the Woodbury identity. The gradient is
-    $\mathbf{w}_u = \hat{\mathbf{d}} - \hat{\mathbf{M}}^{-1}\mathbf{J}_F^\top\mathbf{w}_F$
+    $\mathbf{w}_{\mathrm{dyn}} = \hat{\mathbf{d}} - \hat{\mathbf{M}}^{-1}\mathbf{J}_F^\top\mathbf{w}_{\mathrm{con},F}$
     with $\hat{\mathbf{d}} = \hat{\mathbf{M}}^{-1}\mathbf{f}$ and
-    $\mathbf{A}_F\mathbf{w}_F = \mathbf{J}_F\hat{\mathbf{d}}$. It factorizes
+    $\mathbf{A}_F\mathbf{w}_{\mathrm{con},F} = \mathbf{J}_F\hat{\mathbf{d}}$. It factorizes
     $\hat{\mathbf{M}}$ ($6N_b \times 6N_b$) and needs $c_i > 0$ on $S$.
 \end{itemize}
 Both are exact in exact arithmetic. In the adjoint solve they iterate on
@@ -143,7 +146,7 @@ the two implementations at the engine's PCR budget.
     Body space, $\mathbf{P} = \operatorname{diag}(\mathbf{A}_F)$ & $2\%$ & $3 \cdot 10^{-4}$ & $2\%$ & $1 \cdot 10^{-5}$ \\
     \bottomrule
   \end{tabular}
-  \caption{Relative error of $\mathbf{w}_u$ after one adjoint step with
+  \caption{Relative error of $\mathbf{w}_{\mathrm{dyn}}$ after one adjoint step with
     $S$ = joint/control rows, PCR capped at $16$ iterations, single
     precision: share of draws with more than $10\%$ error and median
     (p50).}
@@ -158,12 +161,12 @@ the two implementations at the engine's PCR budget.
     two rows). The third row still uses the subtraction of
     \eqref{eq:adjoint-pcr}, so the subtraction is not what limits the
     accuracy. The ratio
-    $\|\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w}\| / \|\mathbf{w}_u\|$,
+    $\|\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w}_{\mathrm{con}}\| / \|\mathbf{w}_{\mathrm{dyn}}\|$,
     about $30$ for the engine's formula and $2.5$ for the body-space
-    form, bounds how much a relative error of $\mathbf{w}$ can grow, but
+    form, bounds how much a relative error of $\mathbf{w}_{\mathrm{con}}$ can grow, but
     it does not predict the error: after the elimination, the errors of
-    $\mathbf{w}_S$ and $\mathbf{w}_F$ largely cancel in
-    $\mathbf{J}^\top\mathbf{w}$.
+    $\mathbf{w}_{\mathrm{con},S}$ and $\mathbf{w}_{\mathrm{con},F}$ largely cancel in
+    $\mathbf{J}^\top\mathbf{w}_{\mathrm{con}}$.
   \item The preconditioner matters. Deflation as in
     Section~\ref{sec:dpcr} keeps $\mathbf{P} = \operatorname{diag}(\mathbf{A})$;
     the diagonal of the Schur complement lowers the share of bad draws
