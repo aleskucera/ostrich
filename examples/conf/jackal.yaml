@@ -1,0 +1,26 @@
+defaults:
+  - simulation: base
+  - rendering: gl
+  - logging: disabled
+  - engine: ostrich
+  - _self_
+
+project_name: ${hydra:job.name}
+
+simulation:
+  duration_seconds: 6.0
+  target_timestep_seconds: 2e-2
+
+# Without line search the turning rates are wrong and depend on the time step.
+# 12 iterations keep a 20 ms step just within real time on a GTX 1650.
+engine:
+  nr:
+    max_iters: 12
+  linesearch:
+    enabled: true
+
+control:
+  k_p: 100.0
+  k_d: 0.0
+
+friction_coeff: 0.5  # Clearpath's Gazebo value, not a measurement

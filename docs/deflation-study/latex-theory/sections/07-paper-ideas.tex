@@ -37,8 +37,9 @@ build for the joint/control block and little for the strength rows.
     times faster than the best PCR variant at $W = 1$. A reviewer will ask
     why one should not simply factorize $\mathbf{K}$.
   \item \textbf{The parts are known.} Unit-vector $\mathbf{Z}$ is static
-    condensation, the strength rule is the Ruge--St\"uben C/F criterion,
-    and AGX and \citet{peiret2019schur} solve joints directly and
+    condensation, the strength measure comes from algebraic multigrid and
+    has been used on constraint-space systems
+    \citep{li2025mgpbd,preclik2009iterative}, and AGX and \citet{peiret2019schur} solve joints directly and
     contacts iteratively. Only the combination in a differentiable GPU
     simulator appears to be new.
   \item \textbf{The gain is modest}, about $1.6$ to $1.8$ times at
@@ -52,10 +53,11 @@ chains, quadrupeds, piles) so that $(6N_b)^3$ is too large, or rigid rows
 with $c_i = 0$. Baselines: Jacobi PCR, a block-Jacobi preconditioner with
 the exact joint block (not yet measured; the most obvious competitor),
 body-space Cholesky, and a Kamino-style dense solve \citep{tsounis2026kamino}.
-The most original element is the observation that both rows of a strongly
-coupled pair must be eliminated (Section~\ref{sec:z-strength}); a cheap
-selection rule with a bound on the remaining condition number would give
-the paper a theoretical contribution.
+The most original element is the use of the strength measure to select
+single contact rows for an exact solve (Section~\ref{sec:z-strength}), which
+we have not found in other rigid-body simulators. A cheap selection rule with
+a bound on the remaining condition number would give the paper a theoretical
+contribution.
 
 \paragraph{Venue.}
 A simulation workshop at RSS, ICRA or CoRL with the current material plus

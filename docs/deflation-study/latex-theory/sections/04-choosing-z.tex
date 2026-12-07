@@ -301,16 +301,23 @@ has eigenvalues $1 \pm s_{rj}$. If $s_{rj}$ is close to $1$, the two rows
 are almost parallel, and $1 - s_{rj}$ is a soft mode that Jacobi cannot
 remove. This is exactly the example of Section~\ref{sec:deflated-cg}, where
 $s = 0.99/1.01 \approx 0.98$ gives the scaled eigenvalues $1.98$ and $0.02$.
-Eliminating both rows exactly removes this mode. Eliminating only one of them
-is not enough: the other row stays in the Schur complement with diagonal
-$a_{rr}(1 - s_{rj}^2)$, and since DPCR keeps the preconditioner
-$\mathbf{P} = \operatorname{diag}(\mathbf{A})$, it still sees the small
-eigenvalue $1 - s_{rj}^2 \approx 2(1 - s_{rj})$.
+Eliminating both rows exactly removes this mode. Whether eliminating only one
+of them is enough depends on the preconditioner. The other row stays in the
+Schur complement $\mathbf{A}_F$ with diagonal $a_{rr}(1 - s_{rj}^2)$. With
+$\mathbf{P} = \operatorname{diag}(\mathbf{A})$, as in Section~\ref{sec:dpcr},
+PCR still sees the small eigenvalue
+$1 - s_{rj}^2 \approx 2(1 - s_{rj})$. With
+$\mathbf{P} = \operatorname{diag}(\mathbf{A}_F)$, the engine's default, this
+diagonal is scaled to $1$, and for an isolated pair one row is enough.
 
 The quantity \eqref{eq:strength} is the \emph{strength of connection} used
 by algebraic multigrid to decide which unknowns are strongly coupled; this
 symmetric, scaled form is the one used in smoothed aggregation
-\citep{vanek1996algebraic}. Our rule scores each contact row by its strongest
+\citep{vanek1996algebraic}. It has been used on constraint-space matrices
+before: \citet{li2025mgpbd} build the aggregates of a multigrid solver for
+soft bodies with it, and \citet{preclik2009iterative} tried classical
+algebraic multigrid on the contact impulses of rigid bodies, with little
+success. We use it differently, to pick single rows for an exact solve. Our rule scores each contact row by its strongest
 connection to any other row, joint rows included,
 \begin{equation}
   \sigma_r = \max_{j \ne r} s_{rj},
@@ -318,7 +325,8 @@ connection to any other row, joint rows included,
 and adds unit vectors on the $k_c$ contact rows with the largest $\sigma_r$
 to the joint and control rows. With $k_c = 8$ this gives $k = 26$. Both
 rows of a strongly coupled pair have the same score, so the rule tends to
-pick them together, as the $2 \times 2$ argument requires. The
+pick them together, which $\mathbf{P} = \operatorname{diag}(\mathbf{A})$
+requires. The
 rule needs only the diagonal and the off-diagonal entries of $\mathbf{A}$,
 i.e.\ one pass over the matrix, with no solves and no eigenvectors.
 

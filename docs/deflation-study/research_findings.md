@@ -178,6 +178,61 @@ on the Schur complement, on the GPU and in maximal coordinates, is prior art
 cap, the Krylov/deflation form with a general Z, and the comparison of Z
 sources.
 
+## Is the strength-of-connection row selection (§4.2) original?
+
+Researched 2026-12-07: about ten web searches, the papers below, and text
+searches of the Newton and installed MuJoCo Warp / MJX sources. "Not found"
+means not found in that search, not proof of absence.
+
+**Short answer:** the strength measure is not new in physics simulation, not
+even on constraint-space matrices. Using it to pick individual contact rows
+for an exact solve was not found elsewhere.
+
+**Closest prior work**
+- **MGPBD** (Li et al., SIGGRAPH 2025, arXiv:2505.13390). AMG-preconditioned
+  CG on the global XPBD system, i.e. constraint space, J M⁻¹ Jᵀ + compliance,
+  the same form as our A. Drops weak connections by
+  |A_ij| < θ sqrt(|A_ii| |A_jj|), θ = 0.1: **the same measure as our
+  eq:strength**. Differences: soft bodies and cloth, collisions handled
+  outside the linear solve, and the strength forms aggregates for a coarse
+  space; it does not pick rows to solve exactly.
+- **Preclik, Iglberger & Rüde**, "Iterative Rigid Multibody Dynamics",
+  Multibody Dynamics 2009 (ECCOMAS). Classical AMG on the **contact impulses
+  of rigid bodies**: "strong dependency and strong influence" choose the
+  coarse variables. They report that it "does not work out well": high setup
+  cost, and convergence "impeded by the large null space". They also demand
+  few strong dependencies within the coarse set, the opposite of our rule,
+  which picks strongly coupled rows together.
+- **HPI-MBD** (Wang et al., Mathematics 14(13):2265, 2026). Multibody systems
+  with joints, no contacts. Ruge-Stüben strength on the body-space block, not
+  on the constraints; constraints are clustered by graph partitioning. Read in
+  part.
+- **Peiret et al. 2019; Liu & Andrews, Eurographics 2022 (short paper)**.
+  Automatic partitioning into directly solved subsystems, per time step, by
+  graph degree, number of edges or mass ratio, not by matrix entries.
+
+**Engines**
+- AGX: solve type set per joint and per contact material (see above).
+- Unity Physics: direct or iterative solver assigned by the user.
+- Newton: split by constraint type; no strength-based selection found.
+- MuJoCo: one solver for all constraints; no strength, multigrid or deflation
+  found in the documentation parts read or in MuJoCo Warp / MJX.
+- Not checked: PhysX, Bullet, Drake, Chrono, Havok (partly closed source).
+
+**What seems to be ours:** scoring contact rows by their strongest connection
+and adding the top k_c to the exactly solved joint/control block, as unit
+vectors in a deflated Krylov method, for rigid-body contact.
+
+**Caveats for the claim**
+- The "both rows of a pair must be eliminated" argument (§4.2) needs P = diag(A). With P = diag(A_F), the
+  engine's default, eliminating one row of an isolated pair is enough: the
+  other row's reduced diagonal a_rr(1 − s²) is then scaled to 1.
+- The rule fails or hurts on the tracked MARV (to_do.md, item 4), for a
+  reason close to what Preclik et al. report (dependent contact rows).
+
+**In the write-up:** MGPBD and Preclik et al. are cited in §4.2 and §7.1, and
+the "both rows" claim there is now limited to P = diag(A).
+
 ## Idea: body-space / constraint-space hybrid for better adjoint gradients
 
 Discussed 2026-11-02. Tested offline 2026-11-12: see **Results** at the end
