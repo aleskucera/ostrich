@@ -2,9 +2,10 @@
 
 Status (2026-12-07): M0, M1 and M3 done on branch `feat/cpp-engine`. The forward step (free and
 revolute joints, velocity/position control with the effort cap, contacts, isotropic and anisotropic
-friction) and collision against an infinite plane pass the parity suite against the Warp engine.
-Helhest drives on flat ground on the C++ engine alone (`examples/helhest/drive_cpu.py`) at about
-0.15 ms per step (§11). The adjoint (M4) is not started.
+friction) and collision (infinite plane vs sphere, box and cylinder; box and cylinder vs each
+other) pass the parity suite against the Warp engine. Helhest drives over stairs, a ramp and
+boulders on the C++ engine alone (`examples/helhest/drive_cpu.py`) at about 0.25 ms per step
+(§11). The adjoint (M4) is not started.
 
 ## 1. Why
 
@@ -80,7 +81,8 @@ cpp/
     constraints.hpp/.cpp    # per-row physics: dynamics helpers, joints, control, contact, friction
     engine.cpp              # assembly, Newton loop, best-iterate selection
     linear_solver.hpp/.cpp  # PCR (parity mode) and dense LDLT (direct mode)
-    collision.cpp           # plane vs sphere/box/cylinder (port of Newton), FPS reduction
+    collision.cpp           # pair loop, plane vs sphere/box/cylinder (port of Newton), contact writer, FPS
+    convex.hpp/.cpp         # Newton's general convex path: MPR, GJK, multi-contact manifold
   python/bindings.cpp       # nanobind module `_ostrich_cpu`
   tests/                    # C++ unit tests: finite-difference checks of every row's Jacobian
   bench/bench_step.cpp      # per-step timing of contact-free exported models
@@ -198,14 +200,26 @@ friction, Helhest with a binding 15 Nm effort cap, a box kicked into sliding, an
    agreement is not achievable here (§11.2): when Newton does not converge in 16 iterations, both
    engines follow the same iterates until roundoff splits the sequence and then select different
    best iterates; Warp on CPU vs GPU splits the same way.
-5. **Collision:** along Warp runs (Helhest turning, the sliding box, a dropped sphere, cylinder
-   and box), `collide()` reproduces the contacts Warp used to ~1e-7. One exception, a Newton
-   float32 effect: for a cylinder resting almost exactly upright, Newton's deepest rim point comes
-   from normalising a vector of length sin(tilt) ~ 3e-5, and Warp's point lands ~2 mm off the
-   cylinder surface; the C++ point (double) lies on it.
+5. **Collision:** along 1.5 s Warp runs (Helhest turning; the sliding box; a dropped sphere,
+   cylinder and box; boxes stacked on a static block and a cylinder lying on one; Helhest
+   driving over a 6 cm step and a ramp), `collide()` reproduces the contacts Warp used: median
+   difference ~1.5e-7, 95th percentile below 1.2e-4. The outliers are ill-defined contacts where
+   float32 and double take different branches, each traced to its cause:
+   - a cylinder resting almost exactly upright: Newton picks the deepest rim point by
+     normalising a vector of length sin(tilt) ~ 3e-5, and Warp's point lands ~2 mm off the
+     cylinder surface; the C++ point (double) lies on it;
+   - a line contact (a cylinder lying on a face): the extra "deepest" contact is MPR's witness
+     point, which can lie anywhere along the line (same gap and normal);
+   - a wheel within ~1 mm of an edge: the normal comes from GJK witness points converged only to
+     GJK's tolerance (~2e-5 m), so it is good to ~0.01 in both engines (exact 0.157, Warp
+     0.158, C++ 0.166 in the case traced); MPR itself agrees to 1e-7;
+   - a wheel flat on a face at Newton's 0.1 deg threshold for adding the deepest contact: one
+     step in 150 has an extra contact.
 6. **Trajectory, own collision:** Helhest drives a 3 s turn on each engine alone; the chassis
    stays within ~1.3 mm and 0.01 deg of the Warp run, with no growth. A full-speed brake into an
    in-place turn (the chassis spins through ~140 deg before settling) also stays within 0.7 mm.
+   Over the step and up and off the ramp (pitch up to 26 deg): 3.6 mm after 3 s, 6 mm after 4 s,
+   from a 0.06 deg heading difference picked up at the step edge.
 
 ## 8. Milestones
 
@@ -214,7 +228,7 @@ friction, Helhest with a binding 15 Nm effort cap, a box kicked into sliding, an
 | M0 ✅ | CMake skeleton, model file + exporter, model loading, bindings | Helhest exported and loaded by the parity tests |
 | M1 ✅ | dynamics, joints, control, contact, friction, Newton loop with `parity` PCR | parity levels 1–4 pass on all scenes with injected contacts |
 | M2 | `direct` LDLT mode ✅, benchmark ✅ (laptop), Jetson build, CI job | per-step time on the Jetson vs the 4.5 ms baseline |
-| M3 ✅ | plane-vs-box/cylinder/sphere collision, FPS reduction | levels 5 and 6 pass |
+| M3 ✅ | plane vs box/cylinder/sphere, box/cylinder vs box/cylinder (MPR/GJK/manifold), FPS | levels 5 and 6 pass |
 | M4 | adjoint gradients reusing the factorization | gradients match the Warp adjoint and central finite differences on the Helhest gradient test |
 | M5 | heightfield terrain, threaded batches, meshes as needed | defined when we get there |
 
@@ -260,13 +274,17 @@ q, u = engine.step(q, u, target_vel, dt=0.01, contacts=c)     # injected Warp co
    part of the Newton update. So the direct solver cannot reduce the iteration count, and the
    linear solver is not what limits accuracy or speed on small scenes. A friction update that
    converges would speed up both engines.
-3. **Collision coverage.** Only an infinite plane against spheres, boxes and cylinders, i.e. flat
-   ground. Newton's filtered pair list (`Model.shape_contact_pairs`) is exported, so collision
-   groups and joint filters need no C++ logic. Any other pair yields no contacts while the
-   shapes' bounding spheres are out of range and raises an error once they are in range, so
-   contacts are never silently missing. Next: box vs box (static obstacles), then heightfields
-   (port Newton's triangle path to keep parity, or use a library such as Coal or Jolt and accept
-   different contacts).
-4. **Collision cost** is ~0.02 ms per Helhest step (from Python); the solver ~0.12-0.3 ms.
+3. **Collision coverage.** An infinite plane against spheres, boxes and cylinders (Newton's
+   closed-form functions), and boxes and cylinders against each other (Newton's general convex
+   path: MPR, GJK fallback, 5-direction perturbed support sampling, polygon clipping, reduction
+   to 4 points, back-projection, the deepest-point fallback, the cylinder rolling projection;
+   ported with Warp's buffer aliasing in the clipping kept). Newton's filtered pair list
+   (`Model.shape_contact_pairs`) is exported, so collision groups and joint filters need no C++
+   logic. Any other pair yields no contacts while the shapes' bounding spheres are out of range
+   and raises an error once they are in range, so contacts are never silently missing. Not yet:
+   pairs Newton handles in closed form with spheres and capsules (sphere-box, capsule-box, ...),
+   other convex types (cone, ellipsoid, convex mesh), meshes and heightfields.
+4. **Collision cost** is ~0.02-0.03 ms per Helhest step from Python, with up to 21 contacts on
+   obstacles; the solver ~0.12-0.3 ms.
 5. **Warp's results are roundoff-sensitive where Newton has not converged.** The same Warp step
    on CPU and on GPU differs by up to 2e-4 in velocity once friction is active.

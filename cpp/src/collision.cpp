@@ -1,5 +1,7 @@
 #include "ostrich_cpu/collision.hpp"
 
+#include "convex.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -205,48 +207,58 @@ std::vector<Contact> collide(const Model& m, const std::vector<Transform>& body_
     const Shape& sa = m.shapes[a];
     const Shape& sb = m.shapes[b];
     const Transform Xa = shape_world(m, body_q, a), Xb = shape_world(m, body_q, b);
-    const double gap_sum = sa.gap + sb.gap;
-    const bool supported = sa.type == geo::kPlane && sa.scale.x() == 0.0 && sa.scale.y() == 0.0 &&
-                           (sb.type == geo::kSphere || sb.type == geo::kBox || sb.type == geo::kCylinder);
-    if (!supported) {
-      // Bounding spheres farther apart than the gaps: no contact, as in Newton. Otherwise the
-      // pair needs a narrow phase this port does not have.
-      const double reach = bounding_radius(sa) + bounding_radius(sb) + sa.margin + sb.margin + gap_sum;
-      if ((Xa.p - Xb.p).norm() > reach) continue;
-      throw std::runtime_error("collision between shape types " + std::to_string(sa.type) + " and " +
-                               std::to_string(sb.type) +
-                               " came within contact range; only infinite plane vs sphere, box and "
-                               "cylinder is supported");
-    }
-    const Vec3 n = Xa.q * Vec3::UnitZ();  // from shape a (the plane) into shape b
-    double radius_b = 0.0;  // Newton's radius_eff: spheres are their centre plus a radius
-    Candidates cand;
-    if (sb.type == geo::kSphere) {
-      radius_b = sb.scale.x();
-      cand = plane_sphere(n, Xa.p, Xb.p, radius_b);
-    } else if (sb.type == geo::kBox) {
-      cand = plane_box(n, Xa.p, Xb.p, Xb.q.toRotationMatrix(), sb.scale, gap_sum);
-    } else {
-      cand = plane_cylinder(n, Xa.p, Xb.p, Xb.q * Vec3::UnitZ(), sb.scale.x(), sb.scale.y());
-    }
-
-    // write_contact: surface points on each shape; thickness = radius_eff + margin.
     const Transform Ba = body_pose(m, body_q, a), Bb = body_pose(m, body_q, b);
-    for (int k = 0; k < cand.count; ++k) {
-      const double d = cand.dist[k];  // penetration distance after radius_eff (radius_eff_a = 0)
-      if (d - sa.margin - sb.margin > gap_sum) continue;
-      const Vec3 pa = cand.pos[k] - n * (0.5 * d);
-      const Vec3 pb = cand.pos[k] + n * (0.5 * d + radius_b);
+    const double gap_sum = sa.gap + sb.gap;
+
+    // write_contact: surface points on each shape (centre -+ half the distance along the normal,
+    // pushed out by radius_eff), thickness = radius_eff + margin; dropped beyond the gap.
+    const auto write = [&](const Vec3& center, const Vec3& normal_ab, double dist, double radius_b) {
+      if (dist - sa.margin - sb.margin > gap_sum) return;
+      const Vec3 n = normal_ab.normalized();
       Contact c;
       c.shape0 = a;
       c.shape1 = b;
-      c.point0 = to_body(Ba, pa);
-      c.point1 = to_body(Bb, pb);
+      c.point0 = to_body(Ba, center - n * (0.5 * dist));
+      c.point1 = to_body(Bb, center + n * (0.5 * dist + radius_b));
       c.normal = -n;  // Ostrich: from shape 1 towards shape 0
       c.thickness0 = sa.margin;
       c.thickness1 = radius_b + sb.margin;
       contacts.push_back(c);
+    };
+
+    const bool infinite_plane = sa.type == geo::kPlane && sa.scale.x() == 0.0 && sa.scale.y() == 0.0;
+    if (infinite_plane &&
+        (sb.type == geo::kSphere || sb.type == geo::kBox || sb.type == geo::kCylinder)) {
+      const Vec3 n = Xa.q * Vec3::UnitZ();  // from shape a (the plane) into shape b
+      double radius_b = 0.0;  // Newton's radius_eff: spheres are their centre plus a radius
+      Candidates cand;
+      if (sb.type == geo::kSphere) {
+        radius_b = sb.scale.x();
+        cand = plane_sphere(n, Xa.p, Xb.p, radius_b);
+      } else if (sb.type == geo::kBox) {
+        cand = plane_box(n, Xa.p, Xb.p, Xb.q.toRotationMatrix(), sb.scale, gap_sum);
+      } else {
+        cand = plane_cylinder(n, Xa.p, Xb.p, Xb.q * Vec3::UnitZ(), sb.scale.x(), sb.scale.y());
+      }
+      for (int k = 0; k < cand.count; ++k) write(cand.pos[k], n, cand.dist[k], radius_b);
+      continue;
     }
+
+    // Bounding spheres farther apart than the gaps: no contact, as in Newton's broad phase.
+    const double reach = bounding_radius(sa) + bounding_radius(sb) + sa.margin + sb.margin + gap_sum;
+    if ((Xa.p - Xb.p).norm() > reach) continue;
+
+    if (convex::supported(sa.type) && convex::supported(sb.type)) {
+      const double margin_sum = sa.margin + sb.margin;
+      for (const auto& c : convex::collide({sa.type, sa.scale}, Xa, {sb.type, sb.scale}, Xb, margin_sum,
+                                           gap_sum + margin_sum))
+        write(c.center, c.normal, c.distance, 0.0);
+      continue;
+    }
+    throw std::runtime_error("collision between shape types " + std::to_string(sa.type) + " and " +
+                             std::to_string(sb.type) +
+                             " came within contact range; supported: infinite plane vs sphere, box "
+                             "and cylinder, and box/cylinder vs box/cylinder");
   }
   if (config.max_per_pair > 0) contacts = reduce_fps(m, body_q, contacts, config.max_per_pair);
   return contacts;

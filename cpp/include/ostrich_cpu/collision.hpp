@@ -12,12 +12,13 @@ struct CollisionConfig {
 
 // Contacts for the bodies at poses `body_q`, in the Ostrich convention the engine consumes.
 //
-// A port of Newton's primitive narrow phase for the pairs in model.contact_pairs
-// (collision_primitive.py: plane vs sphere, box and cylinder; narrow_phase.py and
-// sim/collide.py:write_contact), followed by Ostrich's normal flip (core/contacts.py) and
-// farthest-point reduction (collision/fps.py). Other pairs (a box against a box, a finite plane)
-// produce no contacts while their bounding spheres are out of range; once in range,
-// std::runtime_error is thrown rather than contacts being missed.
+// A port of Newton's narrow phase for the pairs in model.contact_pairs: the closed-form functions
+// for an infinite plane vs sphere, box and cylinder (collision_primitive.py), and the general
+// convex path (MPR/GJK + multi-contact manifold, src/convex.cpp) for box and cylinder vs box and
+// cylinder; then Newton's contact writer (sim/collide.py:write_contact), Ostrich's normal flip
+// (core/contacts.py) and farthest-point reduction (collision/fps.py). Other pairs produce no
+// contacts while their bounding spheres are out of range; once in range, std::runtime_error is
+// thrown rather than contacts being missed.
 std::vector<Contact> collide(const Model& model, const std::vector<Transform>& body_q,
                              const CollisionConfig& config = {});
 

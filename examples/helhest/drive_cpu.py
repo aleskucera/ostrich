@@ -1,4 +1,4 @@
-"""Drive Helhest on flat ground with the C++ CPU engine (cpp/), keys I/J/K/L.
+"""Drive Helhest over stairs, a ramp and boulders with the C++ CPU engine (cpp/), keys I/J/K/L.
 
 Physics and collision run in the C++ engine; Newton's GL viewer only draws the poses it returns.
 Build the module first:
@@ -7,14 +7,17 @@ Build the module first:
           -DPython_EXECUTABLE=$(which python) && cmake --build cpp/build-py
     python examples/helhest/drive_cpu.py
 
-Flat ground only: the C++ collision handles an infinite plane against spheres, boxes and
-cylinders (cpp/include/ostrich_cpu/collision.hpp).
+The course is the one in control.py (static boxes); obstacles use mu = 0.7. The C++ collision
+handles an infinite plane against spheres, boxes and cylinders, and boxes and cylinders against
+each other (cpp/include/ostrich_cpu/collision.hpp).
 """
 
 import pathlib
+import random
 import sys
 import time
 
+import newton
 import numpy as np
 import warp as wp
 
@@ -34,10 +37,30 @@ WHEEL_DOFS = slice(6, 9)  # left, right, rear
 FORWARD, TURN = 7.0, 3.0  # wheel speeds [rad/s], as in control.py
 
 
+def add_course(b):
+    """Stairs, a ramp and boulders, laid out as in control.py."""
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.7)
+    for i in range(6):  # stairs: 8 cm steps
+        h = (i + 1) * 0.08
+        b.add_shape_box(-1, wp.transform(wp.vec3(5.0 + i * 0.6, -4.0, h / 2), wp.quat_identity()),
+                        hx=0.3, hy=2.0, hz=h / 2, cfg=cfg)
+    angle = float(np.arctan2(1.0, 5.0))  # ramp: 1 m over 5 m
+    b.add_shape_box(-1, wp.transform(wp.vec3(7.0, 4.0, 0.45), wp.quat_from_axis_angle(wp.vec3(0, 1, 0), -angle)),
+                    hx=2.5, hy=2.0, hz=0.05, cfg=cfg)
+    random.seed(42)  # boulders
+    for _ in range(30):
+        x, y = random.uniform(3.0, 12.0), random.uniform(-2.0, 2.0)
+        yaw = random.uniform(0, 3.14)
+        b.add_shape_box(-1, wp.transform(wp.vec3(x, y, 0.05), wp.quat_from_axis_angle(wp.vec3(0, 0, 1), yaw)),
+                        hx=random.uniform(0.15, 0.5), hy=random.uniform(0.15, 0.5), hz=random.uniform(0.05, 0.15),
+                        cfg=cfg)
+
+
 def build():
     b = OstrichModelBuilder()
     b.rigid_gap = 0.1
     b.add_ground_plane()
+    add_course(b)
     create_helhest_model(b, xform=wp.transform(wp.vec3(0, 0, 0.4), wp.quat_identity()),
                          control_mode="velocity", k_p=150.0, k_d=0.0)
     return b.finalize_replicated(num_worlds=1, gravity=-9.81)

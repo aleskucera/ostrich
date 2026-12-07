@@ -41,6 +41,7 @@ add_library(ostrich_cpu
   src/constraints.cpp
   src/linear_solver.cpp
   src/collision.cpp
+  src/convex.cpp
 )
 target_include_directories(ostrich_cpu PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)

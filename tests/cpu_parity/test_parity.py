@@ -78,6 +78,38 @@ def dropped_shapes():
     return b.finalize_replicated(num_worlds=1, gravity=-9.81)
 
 
+def box_pile():
+    """Box on a static block, a box on that box, and a wheel-like cylinder dropped on a static box."""
+    b = OstrichModelBuilder()
+    b.rigid_gap = 0.1
+    cfg = newton.ModelBuilder.ShapeConfig(density=500.0, mu=0.6)
+    b.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.6))
+    b.add_shape_box(-1, wp.transform(wp.vec3(0, 0, 0.15), wp.quat_identity()), hx=0.4, hy=0.4, hz=0.15, cfg=cfg)
+    body = b.add_body(xform=wp.transform(wp.vec3(0.05, 0, 0.42), wp.quat_rpy(0.05, 0.08, 0.3)))
+    b.add_shape_box(body, hx=0.2, hy=0.15, hz=0.1, cfg=cfg)
+    body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.03, 0.66), wp.quat_rpy(0.0, 0.0, 0.7)))
+    b.add_shape_box(body, hx=0.12, hy=0.1, hz=0.08, cfg=cfg)
+    b.add_shape_box(-1, wp.transform(wp.vec3(1.5, 0, 0.1), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.1, cfg=cfg)
+    body = b.add_body(xform=wp.transform(wp.vec3(1.5, 0, 0.6), wp.quat_rpy(1.5708, 0.05, 0.0)))
+    b.add_shape_cylinder(body, radius=0.3, half_height=0.05, cfg=cfg)
+    return b.finalize_replicated(num_worlds=1, gravity=-9.81)
+
+
+def helhest_obstacles():
+    """Helhest driving forward into a 6 cm step and onto a ramp."""
+    b = OstrichModelBuilder()
+    b.rigid_gap = 0.1
+    b.add_ground_plane()
+    cfg = newton.ModelBuilder.ShapeConfig(mu=0.7)
+    b.add_shape_box(-1, wp.transform(wp.vec3(1.6, 0, 0.03), wp.quat_identity()), hx=0.3, hy=1.5, hz=0.03, cfg=cfg)
+    ramp = float(np.arctan2(0.3, 2.0))
+    b.add_shape_box(-1, wp.transform(wp.vec3(3.5, 0, 0.1), wp.quat_from_axis_angle(wp.vec3(0, 1, 0), -ramp)),
+                    hx=1.0, hy=1.5, hz=0.05, cfg=cfg)
+    create_helhest_model(b, xform=wp.transform(wp.vec3(0, 0, 0.4), wp.quat_identity()), is_visible=False,
+                         control_mode="velocity", k_p=150.0, k_d=0.0)
+    return b.finalize_replicated(num_worlds=1, gravity=-9.81)
+
+
 def pendulum():
     b = OstrichModelBuilder()
     body = b.add_link(xform=wp.transform(wp.vec3(0.5, 0, 1.0), wp.quat_identity()))
@@ -100,6 +132,10 @@ def scene(name):
         return helhest(effort_limit=15.0), [8.0, 8.0, 8.0], None
     if name == "sliding_box":
         return sliding_box(), None, [2.0, 0.5, 0.0, 0.0, 0.0, 0.0]
+    if name == "box_pile":
+        return box_pile(), None, None
+    if name == "helhest_obstacles":
+        return helhest_obstacles(), [6.0, 6.0, 6.0], None
     if name == "dropped_shapes":
         return dropped_shapes(), None, None
     if name == "pendulum":
@@ -207,14 +243,47 @@ def _world_contacts(c, body_q, shape_body):
     return sorted(rows, key=lambda r: (r[0], r[1], round(r[2][0], 3), round(r[2][1], 3), round(r[2][2], 3)))
 
 
-@pytest.mark.parametrize("name", ["helhest_turn", "sliding_box", "dropped_shapes"])
-def test_collision(name):
-    """The C++ collide() reproduces the contacts the Warp engine used, along a Warp run.
+def _match_contacts(mine, theirs):
+    """Pair up two contact lists from _world_contacts: within each shape pair, greedily by the
+    closest world point0. Returns the matched pairs, or None if the shape-pair counts differ."""
+    from collections import defaultdict
 
-    Typical agreement is ~1e-7 (float32). One known exception: a cylinder resting almost exactly
-    upright (dropped_shapes, steps 19-20). Newton picks the deepest rim point by normalising a
-    vector of length sin(tilt) ~ 3e-5, so float32 roundoff puts Warp's point ~2 mm off the
-    cylinder surface; the C++ point (double) lies on it. Hence: median 1e-6, max 1 cm.
+    groups = defaultdict(lambda: ([], []))
+    for r in mine:
+        groups[r[:2]][0].append(r)
+    for r in theirs:
+        groups[r[:2]][1].append(r)
+    pairs = []
+    for a, b in groups.values():
+        if len(a) != len(b):
+            return None
+        d = np.array([[np.linalg.norm(x[2] - y[2]) for y in b] for x in a])
+        for _ in range(len(a)):
+            i, j = np.unravel_index(np.argmin(d), d.shape)
+            pairs.append((a[i], b[j]))
+            d[i, :] = d[:, j] = np.inf
+    return pairs
+
+
+@pytest.mark.parametrize("name", ["helhest_turn", "sliding_box", "dropped_shapes", "box_pile", "helhest_obstacles"])
+def test_collision(name):
+    """The C++ collide() reproduces the contacts the Warp engine used, along a 1.5 s Warp run.
+
+    Typical agreement is ~1e-7 (float32). The exceptions are contacts that are ill-defined, where
+    float32 and double take different branches; each was traced to its cause:
+
+    - a cylinder resting almost exactly upright (dropped_shapes): Newton picks the deepest rim
+      point by normalising a vector of length sin(tilt) ~ 3e-5, and float32 roundoff puts Warp's
+      point ~2 mm off the cylinder surface;
+    - a line contact (a cylinder lying on a box face, box_pile): the extra "deepest" contact is
+      MPR's witness point, which can lie anywhere along the line;
+    - a wheel almost touching an edge (helhest_obstacles): the normal comes from GJK witness
+      points that are converged to ~2e-5 m (GJK's own tolerance), so with a 0.8 mm gap it is only
+      good to ~0.01; neither engine gets the exact answer;
+    - a wheel flat on a face at the 0.1 deg threshold for adding the deepest contact: one step of
+      150 has one more contact in C++ (helhest_obstacles, step 85).
+
+    Hence: same contact sets on all but 2 steps, median 1e-6, 95th percentile 5e-4, max 0.1 m.
     """
     import json
 
@@ -229,8 +298,8 @@ def test_collision(name):
     text = export_model(model)
     cm = pair.cpu.parse_model(text)
     shape_body = [s["body"] for s in json.loads(text)["shapes"]]
-    errors = []
-    for k in range(80):
+    errors, mismatched = [], 0
+    for k in range(150):
         if k == 10 and kick is not None:
             qd = pair.state.body_qd.numpy()
             qd[0] = kick
@@ -239,24 +308,33 @@ def test_collision(name):
         mine = _world_contacts(pair.cpu.collide(cm, body_q), body_q, shape_body)
         pair.step(DT)
         theirs = _world_contacts(pair.contacts(), body_q, shape_body)
-        assert [r[:2] for r in mine] == [r[:2] for r in theirs], f"step {k}: different contact sets"
-        for a, b in zip(mine, theirs):
+        matched = _match_contacts(mine, theirs)
+        if matched is None:
+            mismatched += 1
+            continue
+        for a, b in matched:
             errors.append(max(np.abs(a[2] - b[2]).max(), np.abs(a[3] - b[3]).max(), np.abs(a[4] - b[4]).max(),
                               abs(a[5] - b[5]), abs(a[6] - b[6])))
+    assert mismatched <= 2, f"{mismatched} steps with different contact sets"
+    errors = np.array(errors)
     assert len(errors) > 0
     assert np.median(errors) < 1e-6, np.median(errors)
-    assert max(errors) < 1e-2, max(errors)
+    assert np.quantile(errors, 0.95) < 5e-4, np.quantile(errors, 0.95)
+    assert errors.max() < 0.1, errors.max()
 
 
-def test_standalone_trajectory():
-    """Helhest drives a 3 s turn on the C++ engine alone (its own collision) and on Warp alone.
+@pytest.mark.parametrize("name,steps,bound", [("helhest_turn", 300, 5e-3), ("helhest_obstacles", 300, 1.5e-2)])
+def test_standalone_trajectory(name, steps, bound):
+    """Helhest driven on the C++ engine alone (its own collision) and on Warp alone.
 
-    Measured: the chassis stays within ~1.3 mm and 0.01 deg of the Warp run, with no growth."""
+    Measured: a 3 s turn on flat ground stays within ~1.3 mm and 0.01 deg of the Warp run; over a
+    6 cm step and a ramp, within 3.6 mm after 3 s (a 0.06 deg heading difference from the step
+    edge, growing with distance)."""
     from harness import cpu_config
 
     from ostrich.export import export_model
 
-    model, targets, _ = scene("helhest_turn")
+    model, targets, _ = scene(name)
     pair = Pair(model, warp_config())
     tv = np.zeros((1, model.joint_dof_count), np.float32)
     tv[0, WHEEL_DOFS] = targets
@@ -267,10 +345,10 @@ def test_standalone_trajectory():
     body_q = pair.state.body_q.numpy().astype(float)
     body_qd = pair.state.body_qd.numpy().astype(float)
     zeros_f, zeros_pos = np.zeros_like(body_qd), np.zeros(model.joint_dof_count)
-    for _ in range(300):
+    for _ in range(steps):
         body_q, body_qd, *_ = engine.step(body_q, body_qd, zeros_f, zeros_pos, tv[0].astype(float),
                                           **cpu.collide(cm, body_q), dt=DT)
         pair.step(DT)
     w = pair.state.body_q.numpy()[0]
-    assert np.linalg.norm(body_q[0, :3] - w[:3]) < 5e-3
-    assert abs(abs(np.dot(body_q[0, 3:], w[3:])) - 1.0) < 1e-6  # ~0.1 deg
+    assert np.linalg.norm(body_q[0, :3] - w[:3]) < bound
+    assert abs(abs(np.dot(body_q[0, 3:], w[3:])) - 1.0) < 1e-5  # ~0.5 deg

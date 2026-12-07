@@ -151,3 +151,95 @@ TEST_CASE("box dropped on its own contacts comes to rest on its bottom face") {
     CHECK(s.body_q[0].q.angularDistance(Quat::Identity()) < 1e-3);
   }
 }
+
+namespace {
+
+// A static box (shape 1, top face at z = 0.2) next to the ground, and shape 2 on body 0.
+Model on_static_box(int type, const Vec3& scale) {
+  Model m = ground_and(type, scale);
+  Shape block = m.shapes[0];
+  block.type = geo::kBox;
+  block.scale = Vec3(0.5, 0.5, 0.1);
+  block.X = at(Vec3(0, 0, 0.1));
+  Shape moving = m.shapes[1];
+  m.shapes = {m.shapes[0], block, moving};
+  m.contact_pairs = {{0, 2}, {1, 2}};
+  return m;
+}
+
+// Gap of one contact between the static block (shape 1) and the body (shape 2), whichever order
+// Newton put them in (it orders a pair by shape type).
+double gap2(const Contact& c, const Transform& body) {
+  const Transform X0 = c.shape0 == 2 ? body : Transform{}, X1 = c.shape1 == 2 ? body : Transform{};
+  const Vec3 p0 = X0.point(c.point0) - c.thickness0 * c.normal;
+  const Vec3 p1 = X1.point(c.point1) + c.thickness1 * c.normal;
+  const Vec3 n = c.shape0 == 2 ? Vec3(-c.normal) : c.normal;  // stored normal (see with_block)
+  return n.dot(p0 - p1);
+}
+
+// Contacts with the block, with the normal pointing from the block to the body.
+std::vector<Contact> with_block(const std::vector<Contact>& cs) {
+  std::vector<Contact> out;
+  for (Contact c : cs) {
+    if (c.shape0 != 1 && c.shape1 != 1) continue;
+    if (c.shape0 == 2) c.normal = -c.normal;  // for the checks only; gap2 uses the stored order
+    out.push_back(c);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("box on a box: four corners of the face, normal along the face normal") {
+  const Model m = on_static_box(geo::kBox, Vec3(0.2, 0.15, 0.1));
+  const Transform X = at(Vec3(0.05, -0.02, 0.3), Quat(Eigen::AngleAxisd(0.4, Vec3::UnitZ())));
+  const auto cs = with_block(collide(m, {X}, CollisionConfig{0}));
+  REQUIRE(cs.size() == 4);
+  for (const auto& c : cs) {
+    // MPR accuracy: shapes inflated by 1e-4 m, relative tolerance 1e-5 (normal tilts ~3e-6 rad)
+    CHECK((c.normal + Vec3::UnitZ()).norm() < 1e-5);
+    CHECK(std::abs(gap2(c, X)) < 1e-5);
+    CHECK(c.point1.z() == doctest::Approx(-0.1));
+    CHECK(std::abs(std::abs(c.point1.x()) - 0.2) < 1e-6);
+    CHECK(std::abs(std::abs(c.point1.y()) - 0.15) < 1e-6);
+  }
+}
+
+TEST_CASE("box hovering within the gap gets speculative contacts with the right separation") {
+  const Model m = on_static_box(geo::kBox, Vec3(0.2, 0.15, 0.1));
+  const Transform X = at(Vec3(0, 0, 0.35));  // 5 cm above the block
+  const auto cs = with_block(collide(m, {X}, CollisionConfig{0}));
+  REQUIRE(cs.size() == 4);
+  for (const auto& c : cs) CHECK(gap2(c, X) == doctest::Approx(0.05).epsilon(1e-4));
+  CHECK(with_block(collide(m, {at(Vec3(0, 0, 0.55))})).empty());  // 0.25 away, gaps sum to 0.2
+  CHECK(with_block(collide(m, {at(Vec3(5, 0, 0.3))})).empty());   // far to the side
+}
+
+TEST_CASE("cylinder lying on a box: contacts at both ends of the line contact") {
+  const Model m = on_static_box(geo::kCylinder, Vec3(0.3, 0.05, 0));
+  const Transform X = at(Vec3(0.1, 0, 0.5), Quat(Eigen::AngleAxisd(M_PI / 2, Vec3::UnitX())));
+  const auto cs = with_block(collide(m, {X}, CollisionConfig{0}));
+  REQUIRE(cs.size() >= 2);
+  double ymin = 1, ymax = -1;
+  for (const auto& c : cs) {
+    // Newton widens the line contact into a 1e-5 m strip and samples the cylinder at 2 deg tilts:
+    // gaps of a few 1e-5 m.
+    CHECK((c.normal + Vec3::UnitZ()).norm() < 1e-5);
+    CHECK(std::abs(gap2(c, X)) < 5e-5);
+    const Vec3 p = X.point(c.shape0 == 2 ? c.point0 : c.point1);  // the point on the cylinder
+    CHECK(p.x() == doctest::Approx(0.1).epsilon(1e-5));  // rolling: projected under the axis
+    ymin = std::min(ymin, p.y());
+    ymax = std::max(ymax, p.y());
+  }
+  CHECK(ymin == doctest::Approx(-0.05).epsilon(1e-4));
+  CHECK(ymax == doctest::Approx(0.05).epsilon(1e-4));
+}
+
+TEST_CASE("box dropped on a static box comes to rest on top of it") {
+  Engine e(on_static_box(geo::kBox, Vec3(0.2, 0.15, 0.1)));
+  State s = e.model().state();
+  s.body_q[0] = at(Vec3(0.1, 0, 0.36), Quat(Eigen::AngleAxisd(0.08, Vec3(1, 1, 0).normalized())));
+  for (int k = 0; k < 150; ++k) e.step(s, e.model().control(), collide(e.model(), s.body_q), 0.01, s);
+  CHECK(s.body_q[0].p.z() == doctest::Approx(0.3).epsilon(2e-3));
+  CHECK(s.body_qd[0].norm() < 1e-2);
+}
