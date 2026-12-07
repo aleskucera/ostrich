@@ -120,6 +120,147 @@ maximal coordinates with compliant constraints, what minimal-coordinate
 engines get for free, and so makes budget-limited single-precision
 adjoints accurate.
 
+\paragraph{Why the elimination helps: an error bound.}
+The bound holds for deflation with any full-rank $\mathbf{Z}$; eliminating
+the rows $S$ is the case of unit vectors on $S$. We write
+$\|\mathbf{v}\|_{\mathbf{G}}^2 = \mathbf{v}^\top\mathbf{G}\mathbf{v}$.
+
+\begin{proposition}
+\label{prop:adjoint-bound}
+Let $\tilde{\mathbf{M}}$ and $\mathbf{A}$ be SPD and $\mathbf{C}$ symmetric
+positive semidefinite. Let $\mathbf{x}_m$ be the $m$-th iterate of deflated CG
+or CR for $\mathbf{A}\mathbf{w}_{\mathrm{con}} = \mathbf{b} = \mathbf{J}\mathbf{d}$,
+with SPD preconditioner $\mathbf{P}$ and $\mathbf{x}_0 = \mathbf{Q}\mathbf{b}$
+($\mathbf{Q} = \mathbf{0}$ without deflation), and let
+$\delta\mathbf{w}_{\mathrm{con}} = \mathbf{x}_m - \mathbf{w}_{\mathrm{con}}$.
+In exact arithmetic:
+\begin{enumerate}
+  \item[(a)] The gradient error is at most the solver error:
+    \begin{equation}
+      \|\delta\mathbf{w}_{\mathrm{dyn}}\|_{\tilde{\mathbf{M}}}^2
+      = \|\delta\mathbf{w}_{\mathrm{con}}\|_{\mathbf{A}}^2
+      - \|\delta\mathbf{w}_{\mathrm{con}}\|_{\mathbf{C}}^2
+      \le \|\delta\mathbf{w}_{\mathrm{con}}\|_{\mathbf{A}}^2 .
+      \label{eq:adjoint-energy}
+    \end{equation}
+  \item[(b)] The starting error
+    $\epsilon_{\mathbf{Z}} = \|\mathbf{w}_{\mathrm{con}} - \mathbf{x}_0\|_{\mathbf{A}}$
+    is at most its value $\epsilon_{\mathbf{0}}$ without deflation:
+    \begin{equation}
+      \epsilon_{\mathbf{Z}}^2 = \epsilon_{\mathbf{0}}^2 - \mathbf{b}^\top\mathbf{Q}\mathbf{b},
+      \qquad
+      \epsilon_{\mathbf{0}}^2 = \mathbf{f}^\top(\mathbf{d} - \mathbf{w}_{\mathrm{dyn}}) .
+      \label{eq:adjoint-start}
+    \end{equation}
+    For unit vectors on $S$ and $c_i > 0$,
+    $\epsilon_{\mathbf{0}}^2 = \mathbf{f}^\top(\tilde{\mathbf{M}}^{-1} - \mathbf{K}^{-1})\mathbf{f}$
+    and
+    $\epsilon_{\mathbf{Z}}^2 = \mathbf{f}^\top(\hat{\mathbf{M}}^{-1} - \mathbf{K}^{-1})\mathbf{f}$.
+  \item[(c)] With $\kappa_{\mathbf{Z}} = \mu_{n-k}/\mu_1$, the ratio of the
+    extreme nonzero eigenvalues of $\mathbf{P}^{-1}\tilde{\mathbf{P}}\mathbf{A}$,
+    \begin{equation}
+      \|\delta\mathbf{w}_{\mathrm{dyn}}\|_{\tilde{\mathbf{M}}}
+      \le 2\,\gamma \left(\frac{\sqrt{\kappa_{\mathbf{Z}}} - 1}{\sqrt{\kappa_{\mathbf{Z}}} + 1}\right)^{\!m} \epsilon_{\mathbf{Z}},
+      \qquad
+      \gamma = 1 \text{ (CG)}, \quad \gamma = \sqrt{\kappa_{\mathbf{Z}}} \text{ (CR)}.
+      \label{eq:adjoint-bound}
+    \end{equation}
+  \item[(d)] For the same $\mathbf{P}$, deflation never worsens the bound
+    \eqref{eq:adjoint-bound}.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+\emph{(a)} By \eqref{eq:adjoint-pcr},
+$\delta\mathbf{w}_{\mathrm{dyn}} = -\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\delta\mathbf{w}_{\mathrm{con}}$,
+and $\mathbf{J}\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top = \mathbf{A} - \mathbf{C}$.
+
+\emph{(b)} The starting error is
+$\mathbf{e}_0 = \mathbf{w}_{\mathrm{con}} - \mathbf{Q}\mathbf{b} = \tilde{\mathbf{P}}^\top\mathbf{w}_{\mathrm{con}}$.
+By \eqref{eq:deflation-identities},
+$\epsilon_{\mathbf{Z}}^2 = \mathbf{w}_{\mathrm{con}}^\top\tilde{\mathbf{P}}\mathbf{A}\mathbf{w}_{\mathrm{con}}
+= \mathbf{b}^\top\mathbf{w}_{\mathrm{con}} - \mathbf{b}^\top\mathbf{Q}\mathbf{b}$,
+where
+$\mathbf{b}^\top\mathbf{w}_{\mathrm{con}} = \mathbf{f}^\top\tilde{\mathbf{M}}^{-1}\mathbf{J}^\top\mathbf{w}_{\mathrm{con}}
+= \mathbf{f}^\top(\mathbf{d} - \mathbf{w}_{\mathrm{dyn}})$ and
+$\mathbf{b}^\top\mathbf{Q}\mathbf{b} \ge 0$. For the second form, use
+$\mathbf{w}_{\mathrm{dyn}} = \mathbf{K}^{-1}\mathbf{f}$ \eqref{eq:adjoint-body}
+and the Woodbury identity for $\hat{\mathbf{M}}$:
+$\mathbf{b}^\top\mathbf{Q}\mathbf{b}
+= \mathbf{f}^\top\tilde{\mathbf{M}}^{-1}\mathbf{J}_S^\top\mathbf{A}_{SS}^{-1}\mathbf{J}_S\tilde{\mathbf{M}}^{-1}\mathbf{f}
+= \mathbf{f}^\top(\tilde{\mathbf{M}}^{-1} - \hat{\mathbf{M}}^{-1})\mathbf{f}$.
+
+\emph{(c)} Let $\mathcal{V} = \operatorname{range}(\tilde{\mathbf{P}}^\top)$ and
+$\mathbf{T} = \tilde{\mathbf{P}}^\top\mathbf{P}^{-1}\mathbf{A}$. The deflated
+right-hand side is $\tilde{\mathbf{P}}\mathbf{b} = \mathbf{A}\mathbf{e}_0$, and
+$\tilde{\mathbf{P}}^\top(\mathbf{P}^{-1}\tilde{\mathbf{P}}\mathbf{A}) = \mathbf{T}\tilde{\mathbf{P}}^\top$,
+so the error $\mathbf{e}_m = \mathbf{w}_{\mathrm{con}} - \mathbf{x}_m$ is
+$p(\mathbf{T})\mathbf{e}_0 \in \mathcal{V}$ for a polynomial $p$ of degree at
+most $m$ with $p(0) = 1$, and every such $p$ is available to the method. For
+$\mathbf{u}, \mathbf{v} \in \mathcal{V}$,
+\begin{equation}
+  \mathbf{u}^\top\mathbf{A}\mathbf{T}\mathbf{v}
+  = (\tilde{\mathbf{P}}^\top\mathbf{u})^\top\mathbf{A}\mathbf{P}^{-1}\mathbf{A}\mathbf{v}
+  = \mathbf{u}^\top\mathbf{A}\mathbf{P}^{-1}\mathbf{A}\mathbf{v} ,
+  \label{eq:adjoint-selfadjoint}
+\end{equation}
+so on $\mathcal{V}$ the operator $\mathbf{T}$ is self-adjoint and positive
+definite in the $\mathbf{A}$-inner product. Its eigenvalues there are
+$\mu_1 \le \dots \le \mu_{n-k}$: if $\mathbf{T}\mathbf{v} = \mu\mathbf{v}$, then
+$\mathbf{P}^{-1}\mathbf{A}\mathbf{v}$ is an eigenvector of
+$\mathbf{P}^{-1}\tilde{\mathbf{P}}\mathbf{A}$ for $\mu$, and both operators have
+$n - k$ nonzero eigenvalues.
+CG picks the $p$ that minimizes $\|\mathbf{e}_m\|_{\mathbf{A}}$, so the
+Chebyshev argument behind \eqref{eq:cg-bound} gives the bound with $\gamma = 1$.
+CR minimizes $\|\mathbf{A}\mathbf{e}_m\|_{\mathbf{P}^{-1}}$
+\eqref{eq:dpcr-minimization}, for which the same argument holds. By
+\eqref{eq:adjoint-selfadjoint},
+$\mu_1\|\mathbf{v}\|_{\mathbf{A}}^2 \le \|\mathbf{A}\mathbf{v}\|_{\mathbf{P}^{-1}}^2 \le \mu_{n-k}\|\mathbf{v}\|_{\mathbf{A}}^2$
+on $\mathcal{V}$, and changing the norm of $\mathbf{e}_m$ and $\mathbf{e}_0$ costs
+$\gamma = \sqrt{\kappa_{\mathbf{Z}}}$. Part (a) completes the proof.
+
+\emph{(d)} By \eqref{eq:dpcr-interlacing},
+$\kappa_{\mathbf{Z}} \le \kappa(\mathbf{P}^{-1}\mathbf{A})$. By (b),
+$\epsilon_{\mathbf{Z}} \le \epsilon_{\mathbf{0}}$. The bound is nondecreasing
+in both.
+\end{proof}
+
+\paragraph{What the bound says.}
+$\epsilon_{\mathbf{0}}^2$ measures how much of $\mathbf{f}$ the constraints
+absorb, the source of the cancellation in
+Section~\ref{sec:body-space-adjoint}. Eliminating the joints accounts for their
+share before the first iteration. The bound also shows that the gradient error
+is controlled by
+$\|\delta\mathbf{w}_{\mathrm{con}}\|_{\mathbf{A}} = \|\mathbf{r}\|_{\mathbf{A}^{-1}}$,
+not by the $\|\mathbf{r}\|_2$ of the PCR stopping test.
+
+% Data: ad-hoc double-precision script of 2026-12-07, not in the repo. Systems as in
+% adjoint_hybrid.py (last_nr_systems, 25 systems x 8 draws per scene),
+% 16 iterations, no tolerance, Z = joint/control rows (iterating on A_F explicitly)
+% and Z = 7 random vectors. P = diag(A) unless stated.
+\paragraph{Numerical check.}
+On the systems of Table~\ref{tab:adjoint-elimination}, in double precision, the
+bound is never violated. With $\mathbf{P} = \operatorname{diag}(\mathbf{A})$,
+eliminating the joint/control rows lowers the median
+$\epsilon_{\mathbf{Z}} / \|\mathbf{w}_{\mathrm{dyn}}\|_{\tilde{\mathbf{M}}}$
+from $9.8$ to $2.1$ (obstacle) and from $8.8$ to $1.6$ (terrain), and the median
+condition number from $2.7 \cdot 10^5$ to $9.1 \cdot 10^4$ and from $490$ to $150$.
+
+\paragraph{Limits of the bound.}
+\begin{itemize}
+  \item It is loose: after $16$ CG iterations with elimination, the median bound
+    on the relative error is $3.1$ (obstacle) and $0.30$ (terrain), the median
+    error $1 \cdot 10^{-5}$ and $2 \cdot 10^{-9}$.
+  \item Part (d) compares bounds, not errors, and needs the same $\mathbf{P}$:
+    it does not cover $\operatorname{diag}(\mathbf{A}_F)$ against
+    $\operatorname{diag}(\mathbf{A})$.
+  \item It ignores rounding and the linearization error of loaded contacts
+    described below.
+  \item The ingredients are standard. Whether \eqref{eq:adjoint-bound} is new has
+    not been checked against the literature on inexact saddle-point solvers and
+    inexact adjoints.
+\end{itemize}
+
 \paragraph{Evidence so far.}
 Offline, single step, single precision, against the double-precision
 solution of the same linear system, on $25$ systems $\times$ $8$ random

@@ -93,6 +93,91 @@ methods) or §4 (next to the joint/control Z source).
   https://webapps.cs.umu.se/uminf/reports/2011/009/part1.pdf
 - Peiret et al. 2019: https://doi.org/10.1145/3355621
 
+**Is the AGX system matrix SPD? (2026-12-07)** AGX is closed source, so this
+rests on the SPOOK report (read in part: §3, §13–16, appendices II–III), the
+manual and papers by AGX authors/users, not on AGX code.
+- *Constraint-space (Schur) matrix: yes.* A = G M⁻¹ Gᵀ + T, T the diagonal
+  regularization, is "symmetric and positive definite" (SPOOK report,
+  eq. 109). Same structure as our A = J M⁻¹ Jᵀ + C. PGS works on it
+  matrix-free.
+- *Matrix the direct solver factorizes: symmetric, but indefinite.* It is the
+  un-reduced saddle-point matrix H = [M Gᵀ; G −T], factorized as LDLᵀ
+  (manual: "sparse symmetric indefinite factorization"; Nordberg & Servin,
+  arXiv:1611.03741, §4.2.2). With M, T > 0 its Schur complement is the SPD
+  matrix above. The sign-flipped form [M −Gᵀ; G T] is positive definite but
+  not symmetric.
+- *Full Coulomb friction problem: no.* The bound μν couples friction to the
+  normal force one way only, so the matrix W + Ũ is not symmetric and not
+  even P0 (report, eqs. 84–88). In the split solver each subproblem avoids
+  this: the direct pass has no friction unknowns (friction is on the
+  right-hand side, eq. 96), and PGS projects onto the cone. We avoid it by
+  freezing the friction weight w within a Newton iteration.
+- *The split does not imply SPD.* The reason given for it is the large mass
+  ratios of heavy machines, which need a direct solve for the joints.
+- PGS for friction is now confirmed (report §16; arXiv:2501.05300 §2.2), not
+  only implied. The report iterates on normals and tangents in the PGS pass;
+  the manual describes friction with the normals as input.
+- Not read: Lacoursière, Linde, Sabelström, "Direct Sparse Factorization of
+  Blocked Saddle Point Matrices", PARA 2010 (paywalled), the factorization
+  paper cited for AGX.
+- Closer prior work than AGX: Newton's SCC solver, next entry.
+
+## Newton: direct elimination of joint rows (Kamino SCC, LOX, STEEL)
+
+Researched 2026-12-07 from a local clone (`~/newton`, commit 5b5c735b). Code
+read, not run. Our vendored Newton (May 2026) contains none of this. Paths
+below are relative to `newton/_src/solvers/`.
+
+**SCC, Schur mode (closest to our DPCR)**
+- `SolverKamino` in maximal coordinates, like ostrich. SCC = "Split Constraint
+  Coupling", formerly "DVI"; opt-in, the default backend is PADMM. DVI was
+  added 2026-07-23 (PR #3570), the Schur option 2026-09-09 (PR #4125,
+  "experimental"). Main author: nvtw.
+- Directly solved rows b: all kinematic joint rows **and** the joint "dynamics"
+  rows (armature, damping, implicit PD drives), `kamino/_src/core/conversions.py`
+  (`num_bilateral_cts`). The latter have the inverse joint inertia on the
+  diagonal of D, like the compliance of our control rows. So b corresponds to
+  our joint/control set.
+- Iterated rows u: limits, contacts, joint friction and effort limits.
+- Schur mode (`kamino/_src/solvers/scc/solver.py`,
+  `_solve_with_bilateral_schur_complement`): Cholesky of D_bb per world, form
+  S = D_uu − D_ub D_bb⁻¹ D_bu, iterate on S, one final solve for λ_b.
+- Iteration on S: projected Gauss–Seidel (default), or APGD, an accelerated
+  projected gradient method that applies S as an operator through the factor
+  of D_bb, as DPCR does.
+- Alternating mode (default unless the model has effort-limited PD drives):
+  direct solve of b and projected sweeps on u in turn, close to AGX.
+- The config docs say alternation converges "very slowly" when the rows are
+  strongly coupled, which is why Schur mode exists. They name memory for the
+  response matrices (rows b × rows u) as its cost.
+- D_bb is nearly singular for closed loops in float32: they add a diagonal
+  floor (7e-7 after scaling) and can detect and drop redundant joint rows.
+
+**LOX (closest to our body-space hybrid)**
+- Another experimental Kamino backend. It puts the joints into a body-space
+  matrix M + h² ρ JᵀJ (ρ = augmented-Lagrangian penalty), factorizes it with
+  dense Cholesky, and handles contacts by splitting iterations with projection
+  (`kamino/_src/solvers/lox/system_kernels.py`). Same structure as our
+  M̂ = M̃ + J_Sᵀ C_S⁻¹ J_S, but ρ is a solver parameter corrected by
+  multipliers, not the physical compliance.
+
+**STEEL**
+- Reduced coordinates, so ordinary joints have no rows. Optional
+  `enable_bilateral_preelimination` eliminates up to 8 loop-closure and mimic
+  rows per articulation with a Schur complement, then PGS.
+
+**What is not there**
+- No gradients: the solver guide lists Kamino and STEEL as not differentiable.
+- No deflation (no match for "deflat" in `newton/_src`), and no Krylov method
+  on the Schur complement. Kamino has a conjugate residual solver, for the
+  full regularized Delassus system inside PADMM.
+
+**Consequence for us:** solving the joint/control rows directly and iterating
+on the Schur complement, on the GPU and in maximal coordinates, is prior art
+(public since 2026-09-09). Not covered by it: the adjoint under an iteration
+cap, the Krylov/deflation form with a general Z, and the comparison of Z
+sources.
+
 ## Idea: body-space / constraint-space hybrid for better adjoint gradients
 
 Discussed 2026-11-02. Tested offline 2026-11-12: see **Results** at the end

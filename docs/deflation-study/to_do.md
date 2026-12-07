@@ -132,3 +132,44 @@ To do:
 - Add a test that forces the fallback (two duplicate contact rows).
 - In the write-up (§4.2): the strength rule's 2x2 argument holds in exact
   arithmetic; in float32 it needs a guard against (near-)dependent rows.
+
+## 5. Is the adjoint error bound (§7.2, Proposition 1) new?
+
+Added 2026-12-07. Proposition 1 (`prop:adjoint-bound`) bounds the gradient
+error after m CG/CR iterations and shows that deflation never worsens the
+bound. The proof uses standard tools (energy identity of the Schur
+complement, deflation, Chebyshev bound), so the result may already exist,
+possibly in other notation. Only a quick web search was done (2026-12-07);
+none of the papers below has been read for this question. Until this is
+settled, do not call the result new.
+
+What to look for, by part:
+- (a) ‖δw_dyn‖²_M = ‖δw_con‖²_A − ‖δw_con‖²_C: the error of the primal
+  unknown, recovered by back-substitution from an inexact Schur complement
+  solve. The most likely part to be known.
+- (b) the starting error fᵀ(M̂⁻¹ − K⁻¹)f after eliminating a block of rows.
+- (c), (d) the combination: a bound on the recovered primal unknown (here
+  the gradient) under a fixed iteration budget, with and without deflation.
+
+To do:
+- Read Jiránek & Rozložník, "Maximum attainable accuracy of inexact saddle
+  point solvers", SIAM J. Matrix Anal. Appl. 29(4), 2008, pp. 1297–1321
+  (symmetric case), and "Limiting accuracy of segregated solution methods
+  for nonsymmetric saddle point problems", J. Comput. Appl. Math., 2008
+  (https://www.sciencedirect.com/science/article/pii/S0377042707001720).
+  They analyse the back-substitution step of the Schur complement method,
+  our w_dyn = d − M⁻¹Jᵀw_con. Check whether they also cover a nonzero
+  C block and errors from early stopping, not only rounding.
+- Check the survey Benzi, Golub & Liesen, "Numerical solution of saddle
+  point problems", Acta Numerica 2005 (Schur complement reduction), and
+  follow its references on inexact Uzawa methods.
+- Deflation side: Tang, Nabben, Vuik & Erlangga 2009 (`tang2009comparison`)
+  and Nabben & Vuik on deflation vs. coarse grid correction, for (d) and for
+  deflation seen as a Schur complement.
+- Adjoint side: "Inexact Adjoint Gradients and Directional Tolerances for
+  Full-Potential Airfoil Optimization" (arXiv:2605.17599), Ehrhardt &
+  Roberts (`ehrhardt2023analyzing`), and papers that cite them, for bounds
+  on the gradient in terms of an inexact adjoint solve.
+- Record the result in `research_findings.md`, then update the last item of
+  "Limits of the bound" and "Scope and prior art" in §7.2: cite the source
+  if the result is known, or say what is new.
