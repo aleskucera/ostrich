@@ -1,0 +1,24 @@
+#pragma once
+
+#include <vector>
+
+#include "ostrich_cpu/model.hpp"
+
+namespace ostrich_cpu {
+
+struct CollisionConfig {
+  int max_per_pair = 8;  // FPS reduction: contacts kept per (body0, body1) pair; <= 0 disables it
+};
+
+// Contacts for the bodies at poses `body_q`, in the Ostrich convention the engine consumes.
+//
+// A port of Newton's primitive narrow phase for the pairs in model.contact_pairs
+// (collision_primitive.py: plane vs sphere, box and cylinder; narrow_phase.py and
+// sim/collide.py:write_contact), followed by Ostrich's normal flip (core/contacts.py) and
+// farthest-point reduction (collision/fps.py). Other pairs (a box against a box, a finite plane)
+// produce no contacts while their bounding spheres are out of range; once in range,
+// std::runtime_error is thrown rather than contacts being missed.
+std::vector<Contact> collide(const Model& model, const std::vector<Transform>& body_q,
+                             const CollisionConfig& config = {});
+
+}  // namespace ostrich_cpu

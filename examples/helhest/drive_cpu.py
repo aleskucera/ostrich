@@ -1,0 +1,109 @@
+"""Drive Helhest on flat ground with the C++ CPU engine (cpp/), keys I/J/K/L.
+
+Physics and collision run in the C++ engine; Newton's GL viewer only draws the poses it returns.
+Build the module first:
+
+    cmake -S cpp -B cpp/build-py -G Ninja -DOSTRICH_CPU_PYTHON=ON -DOSTRICH_CPU_TESTS=OFF \\
+          -DPython_EXECUTABLE=$(which python) && cmake --build cpp/build-py
+    python examples/helhest/drive_cpu.py
+
+Flat ground only: the C++ collision handles an infinite plane against spheres, boxes and
+cylinders (cpp/include/ostrich_cpu/collision.hpp).
+"""
+
+import pathlib
+import sys
+import time
+
+import numpy as np
+import warp as wp
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "cpu_parity"))
+sys.path.insert(0, str(ROOT / "examples"))
+
+from harness import import_cpu_module  # noqa: E402
+from helhest.common import create_helhest_model  # noqa: E402
+from ostrich.core.model_builder import OstrichModelBuilder  # noqa: E402
+from ostrich.export import export_model  # noqa: E402
+from ostrich.simulation.sim_config import RenderingConfig  # noqa: E402
+
+DT = 0.01
+FRAME_DT = 1.0 / 30.0
+WHEEL_DOFS = slice(6, 9)  # left, right, rear
+FORWARD, TURN = 7.0, 3.0  # wheel speeds [rad/s], as in control.py
+
+
+def build():
+    b = OstrichModelBuilder()
+    b.rigid_gap = 0.1
+    b.add_ground_plane()
+    create_helhest_model(b, xform=wp.transform(wp.vec3(0, 0, 0.4), wp.quat_identity()),
+                         control_mode="velocity", k_p=150.0, k_d=0.0)
+    return b.finalize_replicated(num_worlds=1, gravity=-9.81)
+
+
+def wheel_targets(viewer):
+    left = right = 0.0
+    if viewer.is_key_down("i"):
+        left += FORWARD
+        right += FORWARD
+    if viewer.is_key_down("k"):
+        left -= FORWARD
+        right -= FORWARD
+    if viewer.is_key_down("j"):
+        left -= TURN
+        right += TURN
+    if viewer.is_key_down("l"):
+        left += TURN
+        right -= TURN
+    return [left, right, 0.5 * (left + right)]
+
+
+def main():
+    cpu = import_cpu_module()
+    model = build()
+    cpu_model = cpu.parse_model(export_model(model))
+    engine = cpu.Engine(cpu_model)  # default config, matching the Warp engine's defaults
+
+    state = model.state()
+    body_q = state.body_q.numpy().astype(float)
+    body_qd = state.body_qd.numpy().astype(float)
+    body_f = np.zeros_like(body_qd)
+    target_pos = np.zeros(model.joint_dof_count)
+    target_vel = np.zeros(model.joint_dof_count)
+
+    viewer = RenderingConfig(vis_type="gl").create_viewer(model, None)
+    viewer.set_model(model)
+    print("Keys: I/K forward/back, J/L turn. Close the window to quit.")
+
+    sim_time, busy, steps, last_report = 0.0, 0.0, 0, time.perf_counter()
+    while viewer.is_running():
+        frame_start = time.perf_counter()
+        if not viewer.is_paused():
+            target_vel[WHEEL_DOFS] = wheel_targets(viewer)
+            t0 = time.perf_counter()
+            for _ in range(round(FRAME_DT / DT)):
+                contacts = cpu.collide(cpu_model, body_q)
+                body_q, body_qd, *_ = engine.step(body_q, body_qd, body_f, target_pos, target_vel,
+                                                  **contacts, dt=DT)
+                steps += 1
+            busy += time.perf_counter() - t0
+            sim_time += round(FRAME_DT / DT) * DT
+            state.body_q.assign(body_q.astype(np.float32))
+
+        viewer.begin_frame(sim_time)
+        viewer.log_state(state)
+        viewer.end_frame()
+
+        now = time.perf_counter()
+        if now - last_report > 2.0 and steps:
+            print(f"collision + step: {busy / steps * 1e3:.3f} ms per {DT * 1e3:.0f} ms step "
+                  f"(Python loop included); chassis at {np.round(body_q[0, :3], 2)}")
+            busy, steps, last_report = 0.0, 0, now
+        time.sleep(max(0.0, FRAME_DT - (time.perf_counter() - frame_start)))  # real time
+    viewer.close()
+
+
+if __name__ == "__main__":
+    main()

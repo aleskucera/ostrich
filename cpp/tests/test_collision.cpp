@@ -1,0 +1,153 @@
+// Contacts from collide() on poses with known answers, and one scene stepped on its own contacts.
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+#include "ostrich_cpu/collision.hpp"
+#include "ostrich_cpu/engine.hpp"
+
+using namespace ostrich_cpu;
+
+namespace {
+
+// Ground plane z = 0 (shape 0, static) and one shape on body 0, as the exporter writes them.
+Model ground_and(int type, const Vec3& scale) {
+  Model m;
+  Body b;
+  b.mass = 1.0;
+  b.inv_mass = 1.0;
+  b.inertia = Mat3::Identity() * 0.01;
+  b.inv_inertia = b.inertia.inverse();
+  m.bodies.push_back(b);
+  Joint j;
+  j.type = JointType::Free;
+  j.child = 0;
+  m.joints.push_back(j);
+  m.dof_count = 6;
+  Shape ground, shape;
+  ground.type = geo::kPlane;
+  ground.gap = shape.gap = 0.1;
+  ground.mu = shape.mu = 0.5;
+  shape.body = 0;
+  shape.type = type;
+  shape.scale = scale;
+  m.shapes = {ground, shape};
+  m.contact_pairs = {{0, 1}};
+  m.initial_state.body_q = {Transform{}};
+  m.initial_state.body_qd = {Spatial::Zero()};
+  m.initial_state.body_f = {Spatial::Zero()};
+  return m;
+}
+
+Transform at(const Vec3& p, const Quat& q = Quat::Identity()) { return {p, q}; }
+
+// Signed gap the engine sees: separation of the two surfaces along the contact normal.
+double gap(const Contact& c, const Transform& body) {
+  const Vec3 p0 = c.point0 - c.thickness0 * c.normal;                 // plane is static
+  const Vec3 p1 = body.point(c.point1) + c.thickness1 * c.normal;
+  return c.normal.dot(p0 - p1);
+}
+
+}  // namespace
+
+TEST_CASE("plane-sphere: one contact at the centre with the radius as thickness") {
+  const Model m = ground_and(geo::kSphere, Vec3(0.1, 0, 0));
+  const auto cs = collide(m, {at(Vec3(0.3, -0.2, 0.15))});
+  REQUIRE(cs.size() == 1);
+  CHECK(cs[0].shape0 == 0);
+  CHECK(cs[0].shape1 == 1);
+  CHECK(cs[0].normal.isApprox(-Vec3::UnitZ()));  // Ostrich: from shape 1 towards shape 0
+  CHECK(cs[0].point1.norm() < 1e-12);
+  CHECK(cs[0].thickness1 == doctest::Approx(0.1));
+  CHECK(cs[0].point0.isApprox(Vec3(0.3, -0.2, 0.0)));
+  CHECK(gap(cs[0], at(Vec3(0.3, -0.2, 0.15))) == doctest::Approx(0.05));
+  CHECK(collide(m, {at(Vec3(0, 0, 0.35))}).empty());  // 0.25 away, gaps sum to 0.2
+}
+
+TEST_CASE("plane-box: the four deepest corners within the gap") {
+  const Model m = ground_and(geo::kBox, Vec3(0.2, 0.15, 0.1));
+  const auto flat = collide(m, {at(Vec3(0, 0, 0.1))});
+  REQUIRE(flat.size() == 4);
+  for (const auto& c : flat) {
+    CHECK(std::abs(c.point1.z() + 0.1) < 1e-12);  // bottom face
+    CHECK(gap(c, at(Vec3(0, 0, 0.1))) == doctest::Approx(0.0).epsilon(1e-12));
+  }
+  // Tilted 0.3 rad about x and lowered: six corners lie within the gap (depths -0.14, -0.05,
+  // +0.05 m, two each), the four deepest are the bottom face.
+  const Transform X = at(Vec3(0, 0, 0.1), Quat(Eigen::AngleAxisd(0.3, Vec3::UnitX())));
+  const auto tilted = collide(m, {X}, CollisionConfig{0});
+  REQUIRE(tilted.size() == 4);
+  for (const auto& c : tilted) CHECK(c.point1.z() == doctest::Approx(-0.1));
+}
+
+TEST_CASE("plane-cylinder: rolling mode on its side, tripod mode upright") {
+  const Model m = ground_and(geo::kCylinder, Vec3(0.3, 0.05, 0));  // radius, half height
+  // Axis along y (lying, like a wheel): deepest rim point and the far side generator.
+  const Transform lying = at(Vec3(0, 0, 0.3), Quat(Eigen::AngleAxisd(M_PI / 2, Vec3::UnitX())));
+  const auto roll = collide(m, {lying});
+  REQUIRE(roll.size() == 2);
+  CHECK(std::abs(lying.point(roll[0].point1).y() - lying.point(roll[1].point1).y()) ==
+        doctest::Approx(0.1));
+  for (const auto& c : roll) CHECK(gap(c, lying) == doctest::Approx(0.0).epsilon(1e-12));
+  // Upright: the tripod's first leg merges with the deepest point, leaving three rim points
+  // 120 degrees apart on the bottom cap.
+  const Transform up = at(Vec3(0, 0, 0.05));
+  const auto tri = collide(m, {up});
+  REQUIRE(tri.size() == 3);
+  for (const auto& c : tri) {
+    CHECK(c.point1.z() == doctest::Approx(-0.05));
+    CHECK(c.point1.head<2>().norm() == doctest::Approx(0.3));
+  }
+}
+
+TEST_CASE("unsupported pairs are rejected once they come within range") {
+  Model m = ground_and(geo::kCapsule, Vec3(0.1, 0.2, 0));
+  CHECK_THROWS_AS(collide(m, {at(Vec3(0, 0, 0.1))}), std::runtime_error);
+  // Two free bodies: a sphere and a box, far apart, then close.
+  m = ground_and(geo::kBox, Vec3(0.1, 0.1, 0.1));
+  m.bodies.push_back(m.bodies[0]);
+  Shape sphere = m.shapes[1];
+  sphere.body = 1;
+  sphere.type = geo::kSphere;
+  sphere.scale = Vec3(0.1, 0, 0);
+  m.shapes.push_back(sphere);
+  m.contact_pairs.push_back({1, 2});
+  CHECK(collide(m, {at(Vec3(0, 0, 1.0)), at(Vec3(1.0, 0, 1.0))}).empty());
+  CHECK_THROWS_AS(collide(m, {at(Vec3(0, 0, 1.0)), at(Vec3(0.3, 0, 1.0))}), std::runtime_error);
+  m = ground_and(geo::kBox, Vec3(0.1, 0.1, 0.1));
+  m.shapes[0].scale = Vec3(1.0, 1.0, 0.0);  // finite plane
+  CHECK_THROWS_AS(collide(m, {at(Vec3(0, 0, 0.1))}), std::runtime_error);
+}
+
+TEST_CASE("farthest-point reduction keeps the deepest contact and spreads the rest") {
+  const Model m = ground_and(geo::kBox, Vec3(0.2, 0.15, 0.1));
+  // Slight tilt about y: the x = +0.2 corners are deepest.
+  const Transform X = at(Vec3(0, 0, 0.1), Quat(Eigen::AngleAxisd(0.01, Vec3::UnitY())));
+  const auto all = collide(m, {X}, CollisionConfig{0});
+  const auto two = collide(m, {X}, CollisionConfig{2});
+  REQUIRE(all.size() == 4);
+  REQUIRE(two.size() == 2);
+  const double deepest = std::max_element(all.begin(), all.end(), [&](const Contact& a, const Contact& b) {
+                           return gap(a, X) > gap(b, X);
+                         })->point1.x();
+  CHECK(deepest > 0.0);
+  // The pair kept is a diagonal: farthest apart.
+  CHECK((two[0].point1 - two[1].point1).head<2>().norm() == doctest::Approx(0.5));
+  CHECK(std::min(two[0].point1.x(), two[1].point1.x()) < 0.0);
+}
+
+TEST_CASE("box dropped on its own contacts comes to rest on its bottom face") {
+  for (LinearSolver solver : {LinearSolver::Pcr, LinearSolver::Direct}) {
+    EngineConfig cfg;
+    cfg.linear_solver = solver;
+    Engine e(ground_and(geo::kBox, Vec3(0.2, 0.15, 0.1)), cfg);
+    State s = e.model().state();
+    s.body_q[0] = at(Vec3(0, 0, 0.13), Quat(Eigen::AngleAxisd(0.05, Vec3::UnitX())));
+    for (int k = 0; k < 150; ++k) e.step(s, e.model().control(), collide(e.model(), s.body_q), 0.01, s);
+    CHECK(s.body_q[0].p.z() == doctest::Approx(0.1).epsilon(2e-3));
+    CHECK(s.body_qd[0].norm() < 1e-2);
+    CHECK(s.body_q[0].q.angularDistance(Quat::Identity()) < 1e-3);
+  }
+}
