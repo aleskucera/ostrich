@@ -6,13 +6,20 @@
 
 namespace ostrich_cpu::convex {
 
-// A convex shape for the support-function path: newton.GeoType and Newton's scale.
+constexpr int kTriangle = 1000;  // GeoTypeEx.TRIANGLE
+
+// A convex shape for the support-function path: newton.GeoType and Newton's scale. A triangle
+// (one face of a mesh) has its first vertex at the shape origin, scale = B - A and aux = C - A.
 struct Shape {
   int type;
   Vec3 scale;
+  Vec3 aux = Vec3::Zero();
 };
 
-bool supported(int type);  // box, cylinder
+bool supported(int type);  // box, cylinder (and triangles, which come from meshes)
+
+// support_function.py support_map in the shape's own frame.
+Vec3 support(const Shape& g, const Vec3& direction);
 
 // One contact before Newton's writer: midpoint between the surfaces, normal from A to B (world),
 // signed distance (negative: penetration).

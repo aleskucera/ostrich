@@ -88,6 +88,22 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
     body = _row(om.shape_body, world)
     mu, mu_perp = _row(om.shape_material_mu, world), _row(om.shape_mu_perp, world)
     friction_axis = _row(om.shape_friction_axis_local, world)
+    # Triangle meshes, each stored once, with the per-shape data Newton's mesh contact reduction
+    # uses (local AABB and voxel grid, geometry/contact_reduction_global.py).
+    meshes, mesh_index = [], {}
+    aabb_lo, aabb_hi = model.shape_collision_aabb_lower.numpy(), model.shape_collision_aabb_upper.numpy()
+    voxels = model._shape_voxel_resolution.numpy()
+
+    def mesh_fields(f):
+        if geo_type[f] != newton.GeoType.MESH:
+            return {}
+        src = model.shape_source[f]
+        if id(src) not in mesh_index:
+            mesh_index[id(src)] = len(meshes)
+            meshes.append({"vertices": src.vertices.tolist(), "indices": src.indices.reshape(-1, 3).tolist()})
+        return {"mesh": mesh_index[id(src)], "aabb_lower": aabb_lo[f].tolist(), "aabb_upper": aabb_hi[f].tolist(),
+                "voxel_resolution": voxels[f].tolist()}
+
     shapes = [
         {
             "body": int(body[s]),
@@ -99,6 +115,7 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
             "mu": float(mu[s]),
             "mu_perp": float(mu_perp[s]),
             "friction_axis_local": friction_axis[s].tolist(),
+            **mesh_fields(f),
         }
         for s, f in enumerate(flat)
     ]
@@ -118,6 +135,7 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
             "bodies": bodies,
             "joints": joints,
             "shapes": shapes,
+            "meshes": meshes,
             "contact_pairs": contact_pairs,
             "initial_state": {"body_q": body_q.tolist(), "body_qd": body_qd.tolist()},
         }

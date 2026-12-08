@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ostrich_cpu/model.hpp"
+#include "mesh.hpp"
 
 namespace ostrich_cpu {
 
@@ -95,9 +96,32 @@ Model parse_model(const std::string& json_text) {
     shape.mu = s.at("mu");
     shape.mu_perp = s.at("mu_perp");
     shape.friction_axis_local = vec3(s.at("friction_axis_local"));
+    if (s.contains("mesh")) {
+      shape.mesh = s.at("mesh");
+      shape.aabb_lower = vec3(s.at("aabb_lower"));
+      shape.aabb_upper = vec3(s.at("aabb_upper"));
+      shape.voxel_resolution = s.at("voxel_resolution").get<std::array<int, 3>>();
+    }
     if (shape.body >= nb) throw std::runtime_error("shape body index out of range");
     m.shapes.push_back(shape);
   }
+
+  for (const auto& jm : j.value("meshes", nlohmann::json::array())) {
+    TriMesh mesh;
+    for (const auto& v : jm.at("vertices")) mesh.vertices.push_back(vec3(v));
+    const int nv = static_cast<int>(mesh.vertices.size());
+    for (const auto& t : jm.at("indices")) {
+      const auto tri = t.get<std::array<int, 3>>();
+      for (int i : tri)
+        if (i < 0 || i >= nv) throw std::runtime_error("mesh vertex index out of range");
+      mesh.triangles.push_back(tri);
+    }
+    build_bvh(mesh);
+    m.meshes.push_back(std::move(mesh));
+  }
+  for (const auto& shape : m.shapes)
+    if ((shape.type == geo::kMesh) != (shape.mesh >= 0) || shape.mesh >= static_cast<int>(m.meshes.size()))
+      throw std::runtime_error("mesh shape without valid mesh data");
 
   const int ns = static_cast<int>(m.shapes.size());
   for (const auto& pr : j.at("contact_pairs")) {

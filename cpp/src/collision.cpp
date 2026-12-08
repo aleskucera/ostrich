@@ -1,6 +1,7 @@
 #include "ostrich_cpu/collision.hpp"
 
 #include "convex.hpp"
+#include "mesh.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -123,9 +124,10 @@ Transform shape_world(const Model& m, const std::vector<Transform>& body_q, int 
 }
 
 // Radius of a sphere around the shape origin that contains the shape; infinite if unknown.
-double bounding_radius(const Shape& s) {
+double bounding_radius(const Model& m, const Shape& s) {
   const Vec3& k = s.scale;
   switch (s.type) {
+    case geo::kMesh: return m.meshes[s.mesh].bounding_radius * k.cwiseAbs().maxCoeff();
     case geo::kSphere: return k.x();
     case geo::kBox: return k.norm();
     case geo::kCylinder:
@@ -204,6 +206,7 @@ std::vector<Contact> collide(const Model& m, const std::vector<Transform>& body_
   std::vector<Contact> contacts;
   for (auto [a, b] : m.contact_pairs) {
     if (m.shapes[a].type > m.shapes[b].type) std::swap(a, b);  // Newton orders pairs by type
+    if (m.shapes[b].type == geo::kMesh) std::swap(a, b);       // except that a mesh comes first
     const Shape& sa = m.shapes[a];
     const Shape& sb = m.shapes[b];
     const Transform Xa = shape_world(m, body_q, a), Xb = shape_world(m, body_q, b);
@@ -245,9 +248,15 @@ std::vector<Contact> collide(const Model& m, const std::vector<Transform>& body_
     }
 
     // Bounding spheres farther apart than the gaps: no contact, as in Newton's broad phase.
-    const double reach = bounding_radius(sa) + bounding_radius(sb) + sa.margin + sb.margin + gap_sum;
+    const double reach = bounding_radius(m, sa) + bounding_radius(m, sb) + sa.margin + sb.margin + gap_sum;
     if ((Xa.p - Xb.p).norm() > reach) continue;
 
+    if (sa.type == geo::kMesh && convex::supported(sb.type)) {
+      for (const auto& c : mesh::collide(m.meshes[sa.mesh], sa, Xa, {sb.type, sb.scale}, Xb, gap_sum,
+                                         sa.margin + sb.margin))
+        write(c.center, c.normal, c.distance, 0.0);
+      continue;
+    }
     if (convex::supported(sa.type) && convex::supported(sb.type)) {
       const double margin_sum = sa.margin + sb.margin;
       for (const auto& c : convex::collide({sa.type, sa.scale}, Xa, {sb.type, sb.scale}, Xb, margin_sum,
@@ -258,7 +267,7 @@ std::vector<Contact> collide(const Model& m, const std::vector<Transform>& body_
     throw std::runtime_error("collision between shape types " + std::to_string(sa.type) + " and " +
                              std::to_string(sb.type) +
                              " came within contact range; supported: infinite plane vs sphere, box "
-                             "and cylinder, and box/cylinder vs box/cylinder");
+                             "and cylinder, and box, cylinder or triangle mesh vs box/cylinder");
   }
   if (config.max_per_pair > 0) contacts = reduce_fps(m, body_q, contacts, config.max_per_pair);
   return contacts;

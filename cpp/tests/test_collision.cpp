@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 #include <stdexcept>
 
 #include "ostrich_cpu/collision.hpp"
 #include "ostrich_cpu/engine.hpp"
+#include "../src/mesh.hpp"
 
 using namespace ostrich_cpu;
 
@@ -242,4 +244,106 @@ TEST_CASE("box dropped on a static box comes to rest on top of it") {
   for (int k = 0; k < 150; ++k) e.step(s, e.model().control(), collide(e.model(), s.body_q), 0.01, s);
   CHECK(s.body_q[0].p.z() == doctest::Approx(0.3).epsilon(2e-3));
   CHECK(s.body_qd[0].norm() < 1e-2);
+}
+
+namespace {
+
+// A static n x n grid mesh over [-size/2, size/2]^2 with height z = h(x, y) (shape 0, no ground
+// plane) and one shape on body 0.
+template <class H>
+Model on_mesh(int type, const Vec3& scale, int n, double size, H h) {
+  Model m = ground_and(type, scale);
+  TriMesh mesh;
+  for (int i = 0; i <= n; ++i)
+    for (int j = 0; j <= n; ++j) {
+      const double x = -0.5 * size + size * i / n, y = -0.5 * size + size * j / n;
+      mesh.vertices.emplace_back(x, y, h(x, y));
+    }
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < n; ++j) {
+      const int a = i * (n + 1) + j, b = a + n + 1, c = b + 1, d = a + 1;
+      mesh.triangles.push_back({a, b, c});  // counter-clockwise seen from +z: normals up
+      mesh.triangles.push_back({a, c, d});
+    }
+  build_bvh(mesh);
+  m.meshes = {mesh};
+  m.shapes[0].type = geo::kMesh;
+  m.shapes[0].mesh = 0;
+  m.shapes[0].scale = Vec3::Ones();
+  for (const auto& v : mesh.vertices) {
+    m.shapes[0].aabb_lower = m.shapes[0].aabb_lower.cwiseMin(v);
+    m.shapes[0].aabb_upper = m.shapes[0].aabb_upper.cwiseMax(v);
+  }
+  m.shapes[0].voxel_resolution = {10, 10, 1};
+  return m;
+}
+
+}  // namespace
+
+TEST_CASE("mesh AABB tree returns exactly the triangles whose bounds overlap the query box") {
+  const Model m = on_mesh(geo::kBox, Vec3::Ones(), 30, 6.0,
+                          [](double x, double y) { return 0.3 * std::sin(2 * x) * std::cos(3 * y); });
+  const TriMesh& mesh = m.meshes[0];
+  std::mt19937 rng(1);
+  std::uniform_real_distribution<double> u(-3.5, 3.5), r(0.0, 0.6);
+  for (int trial = 0; trial < 200; ++trial) {
+    const Vec3 c(u(rng), u(rng), 0.3 * u(rng)), half(r(rng), r(rng), r(rng));
+    std::vector<int> brute;
+    for (int t = 0; t < static_cast<int>(mesh.triangles.size()); ++t) {
+      Vec3 lo = Vec3::Constant(INFINITY), hi = Vec3::Constant(-INFINITY);
+      for (int i : mesh.triangles[t]) {
+        lo = lo.cwiseMin(mesh.vertices[i]);
+        hi = hi.cwiseMax(mesh.vertices[i]);
+      }
+      if ((lo.array() <= (c + half).array()).all() && ((c - half).array() <= hi.array()).all()) brute.push_back(t);
+    }
+    CHECK(mesh::query(mesh, c - half, c + half) == brute);
+  }
+}
+
+TEST_CASE("box on a flat mesh: contacts span the bottom face with zero gap; none from below") {
+  const Model m = on_mesh(geo::kBox, Vec3(0.3, 0.2, 0.1), 8, 4.0, [](double, double) { return 0.0; });
+  const Transform X = at(Vec3(0.13, -0.07, 0.1));
+  const auto cs = collide(m, {X}, CollisionConfig{0});
+  CHECK(collide(m, {X}).size() <= 8);  // farthest-point reduction per body pair
+  // Touching contacts are on the bottom face (to MPR's tolerance); the rest are speculative
+  // contacts with neighbouring triangles' edges, within the 0.2 gap.
+  int touching = 0;
+  double max_x = 0.0, max_y = 0.0;
+  for (const auto& c : cs) {
+    CHECK(c.shape0 == 0);  // the mesh comes first, as in Newton's mesh path
+    const double g = gap(c, X);
+    CHECK(g > -1e-5);
+    CHECK(g < 0.2);
+    if (g > 1e-5) continue;
+    ++touching;
+    CHECK(c.normal.isApprox(-Vec3::UnitZ(), 1e-5));
+    CHECK(std::abs(c.point1.z() + 0.1) < 1e-5);
+    max_x = std::max(max_x, std::abs(c.point1.x()));
+    max_y = std::max(max_y, std::abs(c.point1.y()));
+  }
+  CHECK(touching >= 4);
+  CHECK(max_x == doctest::Approx(0.3));  // the support polygon reaches the corners
+  CHECK(max_y == doctest::Approx(0.2));
+  CHECK(collide(m, {at(Vec3(0.13, -0.07, -0.12))}).empty());  // centre behind every face
+  CHECK(collide(m, {at(Vec3(0.13, -0.07, 0.35))}).empty());   // 0.25 above, gaps sum to 0.2
+}
+
+TEST_CASE("box dropped on a mesh slope stays put; on flat mesh it rests at its half height") {
+  const double slope = 0.15;  // tan: below mu = 0.5, so static friction holds it
+  Engine flat(on_mesh(geo::kBox, Vec3(0.2, 0.15, 0.1), 10, 4.0, [](double, double) { return 0.0; }));
+  State s = flat.model().state();
+  s.body_q[0] = at(Vec3(0.05, 0.1, 0.13), Quat(Eigen::AngleAxisd(0.05, Vec3::UnitX())));
+  for (int k = 0; k < 150; ++k) flat.step(s, flat.model().control(), collide(flat.model(), s.body_q), 0.01, s);
+  CHECK(s.body_q[0].p.z() == doctest::Approx(0.1).epsilon(2e-3));
+  CHECK(s.body_qd[0].norm() < 1e-2);
+
+  Engine tilted(on_mesh(geo::kBox, Vec3(0.2, 0.15, 0.1), 10, 4.0, [&](double x, double) { return slope * x; }));
+  const double a = std::atan(slope);
+  State t = tilted.model().state();
+  t.body_q[0] = at(Vec3(-0.1 * std::sin(a), 0.0, 0.1 * std::cos(a) + 0.002), Quat(Eigen::AngleAxisd(-a, Vec3::UnitY())));
+  const Vec3 start = t.body_q[0].p;
+  for (int k = 0; k < 150; ++k) tilted.step(t, tilted.model().control(), collide(tilted.model(), t.body_q), 0.01, t);
+  CHECK((t.body_q[0].p - start).norm() < 5e-3);
+  CHECK(t.body_qd[0].norm() < 1e-2);
 }

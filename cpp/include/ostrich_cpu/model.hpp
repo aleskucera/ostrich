@@ -35,7 +35,7 @@ struct Joint {
   bool enabled = true;
 };
 
-// newton.GeoType values (the subset the model may contain; collision supports plane pairs only).
+// newton.GeoType values.
 namespace geo {
 constexpr int kPlane = 1, kHeightfield = 2, kSphere = 3, kCapsule = 4, kEllipsoid = 5, kCylinder = 6,
               kBox = 7, kMesh = 8, kCone = 9;
@@ -53,6 +53,26 @@ struct Shape {
   double mu = 0.0;
   double mu_perp = -1.0;                       // < 0: isotropic (use mu)
   Vec3 friction_axis_local = Vec3::Zero();     // zero: isotropic
+  // Triangle mesh shapes only: index into Model::meshes, and the shape's local AABB and voxel grid
+  // (Newton's shape_collision_aabb_lower/upper and voxel resolution, used by contact reduction).
+  int mesh = -1;
+  Vec3 aabb_lower = Vec3::Zero(), aabb_upper = Vec3::Zero();
+  std::array<int, 3> voxel_resolution{1, 1, 1};
+};
+
+// A triangle mesh in its own frame (Newton's scale is applied per shape), with an AABB tree over
+// its triangles built when the model is loaded.
+struct TriMesh {
+  struct Node {
+    Vec3 lower, upper;
+    int left = -1, right = -1;  // children; -1 in a leaf
+    int first = 0, count = 0;   // leaf: range in `order`
+  };
+  std::vector<Vec3> vertices;
+  std::vector<std::array<int, 3>> triangles;
+  std::vector<Node> nodes;  // nodes[0] is the root
+  std::vector<int> order;   // triangle indices, grouped by leaf
+  double bounding_radius = 0.0;  // max |vertex|
 };
 
 struct State {
@@ -83,6 +103,7 @@ struct Model {
   std::vector<Body> bodies;
   std::vector<Joint> joints;
   std::vector<Shape> shapes;
+  std::vector<TriMesh> meshes;
   std::vector<std::array<int, 2>> contact_pairs;  // shape pairs that may collide (Newton's filter)
   Vec3 gravity = Vec3(0.0, 0.0, -9.81);
   int dof_count = 0;

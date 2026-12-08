@@ -110,6 +110,24 @@ def helhest_obstacles():
     return b.finalize_replicated(num_worlds=1, gravity=-9.81)
 
 
+def helhest_terrain_mesh():
+    """Helhest driving over a bumpy triangle-mesh terrain (no ground plane)."""
+    nx, ny = 40, 20  # 8 m x 4 m, 0.2 m cells, two triangles each
+    x, y = np.linspace(-2.0, 6.0, nx + 1), np.linspace(-2.0, 2.0, ny + 1)
+    X, Y = np.meshgrid(x, y, indexing="ij")
+    Z = 0.06 * np.sin(1.7 * X) * np.cos(2.3 * Y) + 0.04 * np.sin(4.1 * X + 1.0)
+    v = np.arange((nx + 1) * (ny + 1)).reshape(nx + 1, ny + 1)
+    a, b_, c, d = v[:-1, :-1], v[1:, :-1], v[1:, 1:], v[:-1, 1:]
+    indices = np.stack([a, b_, c, a, c, d], -1).reshape(-1)
+    b = OstrichModelBuilder()
+    b.rigid_gap = 0.1
+    b.add_shape_mesh(-1, mesh=newton.Mesh(np.stack([X, Y, Z], -1).reshape(-1, 3), indices),
+                     cfg=newton.ModelBuilder.ShapeConfig(mu=0.7))
+    create_helhest_model(b, xform=wp.transform(wp.vec3(0, 0, 0.45), wp.quat_identity()), is_visible=False,
+                         control_mode="velocity", k_p=150.0, k_d=0.0)
+    return b.finalize_replicated(num_worlds=1, gravity=-9.81)
+
+
 def pendulum():
     b = OstrichModelBuilder()
     body = b.add_link(xform=wp.transform(wp.vec3(0.5, 0, 1.0), wp.quat_identity()))
@@ -136,6 +154,8 @@ def scene(name):
         return box_pile(), None, None
     if name == "helhest_obstacles":
         return helhest_obstacles(), [6.0, 6.0, 6.0], None
+    if name == "helhest_terrain_mesh":
+        return helhest_terrain_mesh(), [6.0, 6.0, 6.0], None
     if name == "dropped_shapes":
         return dropped_shapes(), None, None
     if name == "pendulum":
@@ -265,7 +285,8 @@ def _match_contacts(mine, theirs):
     return pairs
 
 
-@pytest.mark.parametrize("name", ["helhest_turn", "sliding_box", "dropped_shapes", "box_pile", "helhest_obstacles"])
+@pytest.mark.parametrize("name", ["helhest_turn", "sliding_box", "dropped_shapes", "box_pile", "helhest_obstacles",
+                                  "helhest_terrain_mesh"])
 def test_collision(name):
     """The C++ collide() reproduces the contacts the Warp engine used, along a 1.5 s Warp run.
 
@@ -275,15 +296,21 @@ def test_collision(name):
     - a cylinder resting almost exactly upright (dropped_shapes): Newton picks the deepest rim
       point by normalising a vector of length sin(tilt) ~ 3e-5, and float32 roundoff puts Warp's
       point ~2 mm off the cylinder surface;
-    - a line contact (a cylinder lying on a box face, box_pile): the extra "deepest" contact is
-      MPR's witness point, which can lie anywhere along the line;
+    - a line contact (a cylinder lying on a box face, box_pile; a wheel on the step's edge,
+      helhest_obstacles): the extra "deepest" contact is the witness point, which can lie anywhere
+      along the line, up to the wheel's 0.11 m width away (same normal and gap);
     - a wheel almost touching an edge (helhest_obstacles): the normal comes from GJK witness
       points that are converged to ~2e-5 m (GJK's own tolerance), so with a 0.8 mm gap it is only
       good to ~0.01; neither engine gets the exact answer;
-    - a wheel flat on a face at the 0.1 deg threshold for adding the deepest contact: one step of
-      150 has one more contact in C++ (helhest_obstacles, step 85).
+    - a wheel flat on a face at the 0.1 deg threshold for adding the deepest contact: one to three
+      steps of 150 have one more contact in C++ (helhest_obstacles, steps 85 and ~117-120);
+    - on mesh terrain (helhest_terrain_mesh) every triangle under a wheel makes its own contact, so
+      line contacts are common, and Newton's mesh reduction keeps one contact per slot, so two
+      candidates of nearly equal score can swap; ~0.3% of contacts differ by more than 1 cm.
 
-    Hence: same contact sets on all but 2 steps, median 1e-6, 95th percentile 5e-4, max 0.1 m.
+    Warp's run differs from run to run (GPU contact order), so which of these occur varies.
+    Hence: same contact sets on all but 4 steps, median 1e-6, 95th percentile 5e-4, and max
+    0.15 m (on the mesh: under 1% of contacts beyond 1 cm).
     """
     import json
 
@@ -315,21 +342,28 @@ def test_collision(name):
         for a, b in matched:
             errors.append(max(np.abs(a[2] - b[2]).max(), np.abs(a[3] - b[3]).max(), np.abs(a[4] - b[4]).max(),
                               abs(a[5] - b[5]), abs(a[6] - b[6])))
-    assert mismatched <= 2, f"{mismatched} steps with different contact sets"
+    assert mismatched <= 4, f"{mismatched} steps with different contact sets"
     errors = np.array(errors)
     assert len(errors) > 0
     assert np.median(errors) < 1e-6, np.median(errors)
     assert np.quantile(errors, 0.95) < 5e-4, np.quantile(errors, 0.95)
-    assert errors.max() < 0.1, errors.max()
+    if name == "helhest_terrain_mesh":
+        assert np.mean(errors > 1e-2) < 0.01, np.mean(errors > 1e-2)
+    else:
+        assert errors.max() < 0.15, errors.max()
 
 
-@pytest.mark.parametrize("name,steps,bound", [("helhest_turn", 300, 5e-3), ("helhest_obstacles", 300, 1.5e-2)])
+@pytest.mark.parametrize("name,steps,bound", [("helhest_turn", 300, 5e-3), ("helhest_obstacles", 300, 3e-2),
+                                              ("helhest_terrain_mesh", 300, 5e-2)])
 def test_standalone_trajectory(name, steps, bound):
     """Helhest driven on the C++ engine alone (its own collision) and on Warp alone.
 
     Measured: a 3 s turn on flat ground stays within ~1.3 mm and 0.01 deg of the Warp run; over a
     6 cm step and a ramp, within 3.6 mm after 3 s (a 0.06 deg heading difference from the step
-    edge, growing with distance)."""
+    edge, growing with distance). On the bumpy terrain mesh, ~2 cm and 0.4 deg after 6 m (3 s);
+    there Warp does not repeat itself either: two GPU runs end ~9 mm apart, GPU and CPU ~8 mm.
+    The same holds on the obstacles: over six Warp runs the chassis ends 0.4-15 mm and 0-1.05 deg
+    from the (deterministic) C++ run, so the bounds allow twice Warp's own spread."""
     from harness import cpu_config
 
     from ostrich.export import export_model
@@ -351,4 +385,4 @@ def test_standalone_trajectory(name, steps, bound):
         pair.step(DT)
     w = pair.state.body_q.numpy()[0]
     assert np.linalg.norm(body_q[0, :3] - w[:3]) < bound
-    assert abs(abs(np.dot(body_q[0, 3:], w[3:])) - 1.0) < 1e-5  # ~0.5 deg
+    assert abs(abs(np.dot(body_q[0, 3:], w[3:])) - 1.0) < 1.5e-4  # ~2 deg

@@ -19,11 +19,52 @@ Vec3 normalize(const Vec3& v) {  // wp.normalize: zero stays zero
   return n > 0.0 ? Vec3(v / n) : Vec3::Zero();
 }
 
-// ---- support_function.py: support_map (box, cylinder) ----------------------------------------
+// ---- support_function.py: support_map (box, cylinder, triangle) -------------------------------
 constexpr double kBoxSupportDeadband = 1.0e-10;
+
+// support_function.py closest_point_on_triangle
+Vec3 closest_point_on_triangle(const Vec3& p, const Vec3& a, const Vec3& b, const Vec3& c) {
+  const Vec3 ab = b - a, ac = c - a;
+  const double ab_sq = ab.dot(ab), ac_sq = ac.dot(ac), EPS2 = 1.0e-20;
+  if (ab.cross(ac).squaredNorm() < EPS2) {  // degenerate: the longest edge (or a vertex)
+    const Vec3 bc = c - b;
+    const double bc_sq = bc.dot(bc);
+    if (ab_sq >= ac_sq && ab_sq >= bc_sq) {
+      if (ab_sq < EPS2) return a;
+      return a + std::clamp((p - a).dot(ab) / ab_sq, 0.0, 1.0) * ab;
+    }
+    if (ac_sq >= bc_sq) return a + std::clamp((p - a).dot(ac) / ac_sq, 0.0, 1.0) * ac;
+    return b + std::clamp((p - b).dot(bc) / bc_sq, 0.0, 1.0) * bc;
+  }
+  const Vec3 ap = p - a;
+  const double d1 = ab.dot(ap), d2 = ac.dot(ap);
+  if (d1 <= 0.0 && d2 <= 0.0) return a;
+  const Vec3 bp = p - b;
+  const double d3 = ab.dot(bp), d4 = ac.dot(bp);
+  if (d3 >= 0.0 && d4 <= d3) return b;
+  const Vec3 cp = p - c;
+  const double d5 = ab.dot(cp), d6 = ac.dot(cp);
+  if (d6 >= 0.0 && d5 <= d6) return c;
+  const double vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) return a + d1 / (d1 - d3) * ab;
+  const double vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) return a + d2 / (d2 - d6) * ac;
+  const double va = d3 * d6 - d5 * d4;
+  if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
+    return b + (d4 - d3) / ((d4 - d3) + (d5 - d6)) * (c - b);
+  const double denom = 1.0 / (va + vb + vc);
+  return a + vb * denom * ab + vc * denom * ac;
+}
+
+}  // namespace
 
 Vec3 support(const Shape& g, const Vec3& d) {
   const double eps = 1.0e-12;
+  if (g.type == kTriangle) {
+    const double da = 0.0, db = g.scale.dot(d), dc = g.aux.dot(d);
+    if (da >= db && da >= dc) return Vec3::Zero();
+    return db >= dc ? g.scale : g.aux;
+  }
   if (g.type == geo::kBox) {
     const double threshold = kBoxSupportDeadband * d.norm();
     return Vec3((d.x() >= -threshold ? 1.0 : -1.0) * g.scale.x(),
@@ -42,6 +83,8 @@ Vec3 support(const Shape& g, const Vec3& d) {
   if (d.z() < 0.0) return Vec3(lateral.x(), lateral.y(), -half_height);
   return lateral;
 }
+
+namespace {
 
 // ---- mpr.py: support maps in A's frame (A at the origin, B relative) -------------------------
 struct Vert {
@@ -71,10 +114,16 @@ struct Pair {
     return v;
   }
 
-  Vert center() const {
+  Vert center() const {  // mpr.py geometric_center
+    Vec3 center_a = Vec3::Zero();
+    if (A.type == kTriangle) {  // B's centre projected onto the triangle, 1% towards its centroid
+      const Vec3 proj = closest_point_on_triangle(pb, Vec3::Zero(), A.scale, A.aux);
+      const Vec3 centroid = (A.scale + A.aux) / 3.0;
+      center_a = proj + 0.01 * (centroid - proj);
+    }
     Vert c;
     c.B = pb;
-    c.BtoA = -pb;
+    c.BtoA = center_a - pb;
     return c;
   }
 };
@@ -627,7 +676,7 @@ void orthonormal_basis(const Vec3& n, Vec3& b1, Vec3& b2) {  // newton.math.orth
 }
 
 // ---- collision_core.py: post_process_axial_on_discrete_contact (no spheres/capsules here) ------
-bool is_discrete(int t) { return t == geo::kBox || t == geo::kPlane; }
+bool is_discrete(int t) { return t == geo::kBox || t == geo::kPlane || t == kTriangle; }
 bool is_axial(int t) { return t == geo::kCylinder || t == geo::kCone; }
 
 RawContact post_process(RawContact c, const Shape& A, const Transform& Xa, const Shape& B, const Transform& Xb) {

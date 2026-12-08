@@ -1,9 +1,10 @@
 # ostrich_cpu: a C++ CPU engine alongside the Warp engine
 
-Status (2026-12-07): M0, M1 and M3 done on branch `feat/cpp-engine`. The forward step (free and
-revolute joints, velocity/position control with the effort cap, contacts, isotropic and anisotropic
-friction) and collision (infinite plane vs sphere, box and cylinder; box and cylinder vs each
-other) pass the parity suite against the Warp engine. Helhest drives over stairs, a ramp and
+Status (2026-12-08): M0, M1 and M3 done on branch `feat/cpp-engine`, meshes from M5. The forward
+step (free and revolute joints, velocity/position control with the effort cap, contacts, isotropic
+and anisotropic friction) and collision (infinite plane vs sphere, box and cylinder; box and
+cylinder vs each other; triangle meshes vs box and cylinder) pass the parity suite against the
+Warp engine. Helhest drives over stairs, a ramp and
 boulders on the C++ engine alone (`examples/helhest/drive_cpu.py`) at about 0.25 ms per step
 (§11). The adjoint (M4) is not started.
 
@@ -83,6 +84,7 @@ cpp/
     linear_solver.hpp/.cpp  # PCR (parity mode) and dense LDLT (direct mode)
     collision.cpp           # pair loop, plane vs sphere/box/cylinder (port of Newton), contact writer, FPS
     convex.hpp/.cpp         # Newton's general convex path: MPR, GJK, multi-contact manifold
+    mesh.hpp/.cpp           # triangle mesh vs convex: AABB tree, per-triangle convex path, Newton's reduction
   python/bindings.cpp       # nanobind module `_ostrich_cpu`
   tests/                    # C++ unit tests: finite-difference checks of every row's Jacobian
   bench/bench_step.cpp      # per-step timing of contact-free exported models
@@ -138,8 +140,10 @@ nanobind (only for the Python module).
 A JSON file written by `src/ostrich/export/cpu_model.py` from a finalized
 Newton `Model`. It holds the static model only: bodies, joints, shapes with
 their materials and custom attributes (`mu_perp`, `friction_axis_local`),
-gravity and the format version. Mesh and heightfield data go in a binary
-side-file when those shapes are added (M5). JSON is chosen because the model is
+gravity and the format version. Triangle meshes are stored once each (vertices
+and indices) with, per mesh shape, the local AABB and voxel grid Newton's
+contact reduction uses; the AABB tree is built when the model is loaded.
+Heightfield data will need a format when they are added (M5). JSON is chosen because the model is
 small, easy to diff and easy to inspect; it is loaded once.
 
 States, controls and contact sets travel through the bindings as NumPy arrays
@@ -208,18 +212,29 @@ friction, Helhest with a binding 15 Nm effort cap, a box kicked into sliding, an
    - a cylinder resting almost exactly upright: Newton picks the deepest rim point by
      normalising a vector of length sin(tilt) ~ 3e-5, and Warp's point lands ~2 mm off the
      cylinder surface; the C++ point (double) lies on it;
-   - a line contact (a cylinder lying on a face): the extra "deepest" contact is MPR's witness
-     point, which can lie anywhere along the line (same gap and normal);
+   - a line contact (a cylinder lying on a face, a wheel on the step's edge): the extra
+     "deepest" contact is the witness point, which can lie anywhere along the line (same gap and
+     normal), up to a wheel's width (0.11 m) apart;
    - a wheel within ~1 mm of an edge: the normal comes from GJK witness points converged only to
      GJK's tolerance (~2e-5 m), so it is good to ~0.01 in both engines (exact 0.157, Warp
      0.158, C++ 0.166 in the case traced); MPR itself agrees to 1e-7;
-   - a wheel flat on a face at Newton's 0.1 deg threshold for adding the deepest contact: one
-     step in 150 has an extra contact.
+   - a wheel flat on a face at Newton's 0.1 deg threshold for adding the deepest contact: one to
+     three steps in 150 have an extra contact (Warp's run varies between runs, so which of these
+     cases occur does too);
+   - on a terrain mesh (Helhest over 6 m of bumps): the contact sets match on all 150 steps,
+     median 4e-7, but every triangle under a wheel gives its own (often line) contact, and
+     Newton's reduction keeps one contact per slot, so near-equal candidates can swap: ~0.3% of
+     contacts differ by more than 1 cm. Of those beyond 1 mm, nearly all are separated contacts,
+     i.e. GJK's tolerance as above.
 6. **Trajectory, own collision:** Helhest drives a 3 s turn on each engine alone; the chassis
    stays within ~1.3 mm and 0.01 deg of the Warp run, with no growth. A full-speed brake into an
    in-place turn (the chassis spins through ~140 deg before settling) also stays within 0.7 mm.
    Over the step and up and off the ramp (pitch up to 26 deg): 3.6 mm after 3 s, 6 mm after 4 s,
-   from a 0.06 deg heading difference picked up at the step edge.
+   from a 0.06 deg heading difference picked up at the step edge, in one Warp run; over six
+   runs Warp itself ends 0.4-15 mm and up to 1 deg from the (deterministic) C++ run, so the test
+   bounds are twice that spread. Over the terrain mesh: ~2 cm
+   and 0.4 deg after 6 m (3 s); Warp is not repeatable there either (two GPU runs end ~9 mm
+   apart, GPU vs CPU ~8 mm).
 
 ## 8. Milestones
 
@@ -230,7 +245,7 @@ friction, Helhest with a binding 15 Nm effort cap, a box kicked into sliding, an
 | M2 | `direct` LDLT mode ✅, benchmark ✅ (laptop), Jetson build, CI job | per-step time on the Jetson vs the 4.5 ms baseline |
 | M3 ✅ | plane vs box/cylinder/sphere, box/cylinder vs box/cylinder (MPR/GJK/manifold), FPS | levels 5 and 6 pass |
 | M4 | adjoint gradients reusing the factorization | gradients match the Warp adjoint and central finite differences on the Helhest gradient test |
-| M5 | heightfield terrain, threaded batches, meshes as needed | defined when we get there |
+| M5 | triangle mesh vs box/cylinder ✅; heightfields, threaded batches | mesh: levels 5 and 6 pass on mesh terrain |
 
 M1–M2 is the go/no-go point. If the direct mode does not beat the GPU graph by
 a wide margin, we stop there.
@@ -263,10 +278,20 @@ q, u = engine.step(q, u, target_vel, dt=0.01, contacts=c)     # injected Warp co
 
 ## 11. Findings so far
 
-1. **Speed.** C++ engine on Helhest driving a turn on flat ground (6 contacts, about 36
-   constraint rows), single thread, laptop: median 0.32 ms per step with PCR, 0.35 ms with the
-   direct solver, against 4.5 ms for the Warp engine with a CUDA graph (about 14x). Not optimised
-   yet: every Newton iteration rebuilds the dense Jacobian and allocates.
+1. **Speed** (`bench/bench_step.cpp`; Helhest, 1 world, collision included, waiting for each step;
+   laptop: Core Ultra 7 155H, RTX A500, performance profile, 2026-12-08). Median per step:
+
+   | scene | C++ PCR | C++ direct | Warp + CUDA graph | Warp GPU, no graph | Warp CPU |
+   |---|---|---|---|---|---|
+   | turn, flat ground (6 contacts) | 0.14 ms | 0.16 ms | 8.7 ms* | 71 ms* | 59 ms* |
+   | step and ramp (11 contacts) | 0.15 ms | 0.19 ms | 8.1 ms* | 62 ms* | 53 ms* |
+   | terrain mesh (24 contacts) | 0.47 ms | 0.63 ms | 9.4 ms | | |
+
+   \* on battery; an earlier mains-powered run gave 4.5 ms for the graph on flat ground, so the
+   C++ engine is ~20-55x faster than the graph. Collision itself is 0.6 us (flat), 4.6 us
+   (boxes) and 0.12 ms (mesh: the convex path once per triangle near each wheel) of these. p99 is 2-3x the median (steps
+   that run all Newton iterations). Not optimised yet: every Newton iteration rebuilds the dense
+   Jacobian and allocates.
 2. **Newton does not converge on most steps, in either engine.** With the default 16 iterations,
    the median step runs all 16. With 60 iterations, double precision and an exact linear solve,
    Newton still stalls at ||R||^2 ~ 1e-5 through contact transitions (Helhest landing). The cause
@@ -281,10 +306,14 @@ q, u = engine.step(q, u, target_vel, dt=0.01, contacts=c)     # injected Warp co
    ported with Warp's buffer aliasing in the clipping kept). Newton's filtered pair list
    (`Model.shape_contact_pairs`) is exported, so collision groups and joint filters need no C++
    logic. Any other pair yields no contacts while the shapes' bounding spheres are out of range
-   and raises an error once they are in range, so contacts are never silently missing. Not yet:
-   pairs Newton handles in closed form with spheres and capsules (sphere-box, capsule-box, ...),
-   other convex types (cone, ellipsoid, convex mesh), meshes and heightfields.
-4. **Collision cost** is ~0.02-0.03 ms per Helhest step from Python, with up to 21 contacts on
-   obstacles; the solver ~0.12-0.3 ms.
+   and raises an error once they are in range, so contacts are never silently missing. Triangle
+   meshes against boxes and cylinders follow Newton's mesh path: triangles from an AABB query
+   (the convex shape's tight AABB grown by the gap), back faces skipped, the convex path per
+   triangle (with Newton's triangle support and MPR start point), then Newton's global contact
+   reduction (20 icosahedron normal bins x 6 spatial extremes + deepest, and 100 voxel depth
+   slots) before the writer and FPS. Not yet: pairs Newton handles in closed form with spheres
+   and capsules (sphere-box, capsule-box, ...), other convex types (cone, ellipsoid, convex
+   mesh), mesh vs plane, mesh vs mesh (Newton's SDF path) and heightfields.
+4. **Collision cost**: see 1; from Python, `collide()` adds ~0.02 ms of call overhead.
 5. **Warp's results are roundoff-sensitive where Newton has not converged.** The same Warp step
    on CPU and on GPU differs by up to 2e-4 in velocity once friction is active.
