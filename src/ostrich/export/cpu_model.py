@@ -1,4 +1,4 @@
-"""Export a finalized Newton model to the ostrich_cpu model file (cpp/DESIGN.md §5).
+"""Export a finalized Newton model to the model file of the C++ engine (ostrich-cpp, DESIGN.md §5).
 
 The tables are read through `OstrichModel`, i.e. exactly as the Warp engine sees them: per-world
 body and joint indices, and the per-world shape table with global shapes (such as a shared ground
