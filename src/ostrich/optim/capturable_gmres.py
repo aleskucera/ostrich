@@ -6,9 +6,9 @@ loop. This one allocates everything once.
 
 One cycle of GMRES(m), x0 = 0, right Jacobi preconditioning (x = P y):
 Arnoldi with classical Gram-Schmidt applied twice; dot products and norms are
-block-parallel tile reductions; Givens rotations run on one thread. Convergence (|r| <= max(tol |b|, atol)) is a device
-flag: once set, the remaining iterations' kernels return immediately, so the
-launch sequence is fixed at capture time. Single vector (num_worlds == 1).
+block-parallel tile reductions; Givens rotations run on one thread. The iterations run under wp.capture_while
+(nested inside the engine's NR loop when captured) and stop at convergence,
+|r| <= max(tol |b|, atol), or after m iterations. Single vector (num_worlds == 1).
 """
 
 import warp as wp
@@ -20,7 +20,8 @@ BLOCK = wp.constant(256)
 @wp.kernel
 def _init_kernel(b: wp.array(dtype=wp.float32), n: int, m: int, tol: float, atol: float,
                  g: wp.array(dtype=wp.float32), H: wp.array(dtype=wp.float32, ndim=2),
-                 info: wp.array(dtype=wp.float32)):
+                 info: wp.array(dtype=wp.float32), jd: wp.array(dtype=wp.int32),
+                 run: wp.array(dtype=wp.int32)):
     # One block. info: [0] done flag, [1] columns used, [2] tolerance, [3] |r|
     _blk, lane = wp.tid()
     s = float(0.0)
@@ -45,8 +46,11 @@ def _init_kernel(b: wp.array(dtype=wp.float32), n: int, m: int, tol: float, atol
         info[3] = beta
         info[1] = 0.0
         info[0] = 0.0
+        jd[0] = 0
+        run[0] = 1
         if beta <= tl:
             info[0] = 1.0
+            run[0] = 0
 
 
 @wp.kernel
@@ -60,20 +64,22 @@ def _init_basis_kernel(b: wp.array(dtype=wp.float32), info: wp.array(dtype=wp.fl
 
 
 @wp.kernel
-def _precond_kernel(P_inv: wp.array(dtype=wp.float32), V: wp.array(dtype=wp.float32, ndim=2), j: int,
+def _precond_kernel(P_inv: wp.array(dtype=wp.float32), V: wp.array(dtype=wp.float32, ndim=2), jd: wp.array(dtype=wp.int32),
                     info: wp.array(dtype=wp.float32), z: wp.array(dtype=wp.float32)):
     k = wp.tid()
+    j = jd[0]
     if info[0] != 0.0:
         return
     z[k] = P_inv[k] * V[j, k]
 
 
 @wp.kernel
-def _dots_kernel(V: wp.array(dtype=wp.float32, ndim=2), w: wp.array(dtype=wp.float32), j: int, n: int,
+def _dots_kernel(V: wp.array(dtype=wp.float32, ndim=2), w: wp.array(dtype=wp.float32), jd: wp.array(dtype=wp.int32), n: int,
                  info: wp.array(dtype=wp.float32), c: wp.array(dtype=wp.float32),
                  H: wp.array(dtype=wp.float32, ndim=2)):
     # One block per basis vector i (the early return is uniform per block).
     i, lane = wp.tid()
+    j = jd[0]
     if info[0] != 0.0 or i > j:
         return
     s = float(0.0)
@@ -88,9 +94,10 @@ def _dots_kernel(V: wp.array(dtype=wp.float32, ndim=2), w: wp.array(dtype=wp.flo
 
 
 @wp.kernel
-def _sub_kernel(V: wp.array(dtype=wp.float32, ndim=2), c: wp.array(dtype=wp.float32), j: int,
+def _sub_kernel(V: wp.array(dtype=wp.float32, ndim=2), c: wp.array(dtype=wp.float32), jd: wp.array(dtype=wp.int32),
                 info: wp.array(dtype=wp.float32), w: wp.array(dtype=wp.float32)):
     k = wp.tid()
+    j = jd[0]
     if info[0] != 0.0:
         return
     s = float(0.0)
@@ -100,12 +107,13 @@ def _sub_kernel(V: wp.array(dtype=wp.float32, ndim=2), c: wp.array(dtype=wp.floa
 
 
 @wp.kernel
-def _norm_givens_kernel(w: wp.array(dtype=wp.float32), j: int, n: int,
+def _norm_givens_kernel(w: wp.array(dtype=wp.float32), jd: wp.array(dtype=wp.int32), n: int,
                         H: wp.array(dtype=wp.float32, ndim=2), g: wp.array(dtype=wp.float32),
                         cs: wp.array(dtype=wp.float32), sn: wp.array(dtype=wp.float32),
                         info: wp.array(dtype=wp.float32), nrm: wp.array(dtype=wp.float32)):
     # One block: parallel norm, then lane 0 applies the Givens rotations.
     _blk, lane = wp.tid()
+    j = jd[0]
     if info[0] != 0.0:
         return
     s = float(0.0)
@@ -144,13 +152,24 @@ def _norm_givens_kernel(w: wp.array(dtype=wp.float32), j: int, n: int,
 
 
 @wp.kernel
-def _normalize_kernel(w: wp.array(dtype=wp.float32), nrm: wp.array(dtype=wp.float32), j: int,
+def _normalize_kernel(w: wp.array(dtype=wp.float32), nrm: wp.array(dtype=wp.float32), jd: wp.array(dtype=wp.int32),
                       info: wp.array(dtype=wp.float32), V: wp.array(dtype=wp.float32, ndim=2)):
     k = wp.tid()
+    j = jd[0]
     # Runs even on the iteration that just converged; harmless (column unused).
     h = nrm[0]
     if h > 1.0e-30 and float(j + 1) == info[1]:
         V[j + 1, k] = w[k] / h
+
+
+@wp.kernel
+def _advance_kernel(info: wp.array(dtype=wp.float32), m: int, jd: wp.array(dtype=wp.int32),
+                    run: wp.array(dtype=wp.int32)):
+    j = jd[0] + 1
+    jd[0] = j
+    run[0] = 0
+    if info[0] == 0.0 and j < m:
+        run[0] = 1
 
 
 @wp.kernel
@@ -195,25 +214,32 @@ class CapturableGMRES:
         self.nrm = wp.zeros(1, dtype=wp.float32, device=device)
         # [done, columns used, tolerance, |r| estimate]
         self.info = wp.zeros(4, dtype=wp.float32, device=device)
+        self.jd = wp.zeros(1, dtype=wp.int32, device=device)  # current iteration j
+        self.run = wp.zeros(1, dtype=wp.int32, device=device)  # loop condition
 
     def solve(self, matvec, P_inv, b, x, tol: float, atol: float):
         """x = A⁻¹ b (approximately). matvec(x2d, y2d, z2d, alpha, beta): z = alpha A x + beta y
         on (1, n) arrays. P_inv: diagonal right preconditioner. All arrays 1-D of length n."""
         n, m, dev = self.n, self.m, self.device
-        V, H, info = self.V, self.H, self.info
-        wp.launch_tiled(_init_kernel, dim=[1], inputs=[b, n, m, tol, atol], outputs=[self.g, H, info],
-                        block_dim=256, device=dev)
+        V, H, info, jd = self.V, self.H, self.info, self.jd
+        wp.launch_tiled(_init_kernel, dim=[1], inputs=[b, n, m, tol, atol],
+                        outputs=[self.g, H, info, jd, self.run], block_dim=256, device=dev)
         wp.launch(_init_basis_kernel, dim=n, inputs=[b, info], outputs=[V], device=dev)
         z2, w2 = self.z.reshape((1, n)), self.w.reshape((1, n))
-        for j in range(m):
-            wp.launch(_precond_kernel, dim=n, inputs=[P_inv, V, j, info], outputs=[self.z], device=dev)
+
+        def iteration():
+            wp.launch(_precond_kernel, dim=n, inputs=[P_inv, V, jd, info], outputs=[self.z], device=dev)
             matvec(z2, w2, w2, 1.0, 0.0)
             for _ in range(2):  # classical Gram-Schmidt, twice
-                wp.launch_tiled(_dots_kernel, dim=[j + 1], inputs=[V, self.w, j, n, info], outputs=[self.c, H],
+                wp.launch_tiled(_dots_kernel, dim=[m + 1], inputs=[V, self.w, jd, n, info], outputs=[self.c, H],
                                 block_dim=256, device=dev)
-                wp.launch(_sub_kernel, dim=n, inputs=[V, self.c, j, info], outputs=[self.w], device=dev)
-            wp.launch_tiled(_norm_givens_kernel, dim=[1], inputs=[self.w, j, n, H, self.g, self.cs, self.sn, info],
+                wp.launch(_sub_kernel, dim=n, inputs=[V, self.c, jd, info], outputs=[self.w], device=dev)
+            wp.launch_tiled(_norm_givens_kernel, dim=[1], inputs=[self.w, jd, n, H, self.g, self.cs, self.sn, info],
                             outputs=[self.nrm], block_dim=256, device=dev)
-            wp.launch(_normalize_kernel, dim=n, inputs=[self.w, self.nrm, j, info], outputs=[V], device=dev)
+            wp.launch(_normalize_kernel, dim=n, inputs=[self.w, self.nrm, jd, info], outputs=[V], device=dev)
+            wp.launch(_advance_kernel, dim=1, inputs=[info, m], outputs=[jd, self.run], device=dev)
+
+        # Runs only until converged (device-side condition; on the host when eager).
+        wp.capture_while(self.run, iteration)
         wp.launch(_backsolve_kernel, dim=1, inputs=[H, self.g, info, self.y, m], device=dev)
         wp.launch(_update_kernel, dim=n, inputs=[V, self.y, P_inv, info], outputs=[x], device=dev)

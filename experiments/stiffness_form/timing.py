@@ -5,7 +5,12 @@ Like production (InteractiveSimulator with use_cuda_graph): one physics step
 CUDA graph once and replayed. The engine's NR loop runs under
 wp.capture_while, so a step costs what its iterations cost.
 
-Per config: ms/step over the replayed run (median of per-segment timings),
+The laptop GPU's clock ramps and throttles with load and temperature, so the
+configs are timed interleaved: all graphs are captured first, then replayed
+round-robin in segments of SEGMENT steps after a warm-up, and the SM clock is
+sampled each round.
+
+Per config: ms/step (median over segments),
 NR iterations (read back in a separate pass), and, as a correctness check,
 the chassis x trajectory over the first 45 steps (flat driving, before any
 impact; later the obstacle climb is chaotic and runs diverge) compared with
@@ -15,6 +20,7 @@ Run: PYTHONPATH=src python experiments/stiffness_form/timing.py
 """
 
 import pathlib
+import subprocess
 import sys
 import time
 
@@ -40,9 +46,14 @@ def make(model, cfg):
     tgt[6:9] = H.DRIVE
     wp.copy(ctrl.joint_target_vel, wp.array(tgt, dtype=wp.float32, device=model.device))
 
+    # Contacts buffer allocated once, outside capture: a buffer allocated inside
+    # the capture would be freed when step() returns while the graph still
+    # writes to it (illegal memory access once another graph reuses the memory).
+    contacts = model.collide(cur)
+
     def step():
         cur.clear_forces()
-        contacts = model.collide(cur)
+        model.collide(cur, contacts)
         engine.step(cur, nxt, ctrl, contacts, H.DT)
         wp.copy(cur.body_q, nxt.body_q)
         wp.copy(cur.body_qd, nxt.body_qd)
@@ -60,22 +71,41 @@ def run_eager(model, cfg, steps=50):
     return np.array(xs), np.array(iters)
 
 
-def run_graph(model, cfg):
+def capture(model, cfg):
+    """Returns the graph and the objects whose memory it uses (keep them alive)."""
     engine, cur, step = make(model, cfg)
     step()  # first step eagerly: loads modules (no compilation inside capture)
     with wp.ScopedCapture() as cap:
         step()
-    graph = cap.graph
-    # Pass 1: timing, no host reads inside the timed segments.
-    samples = []
+    wp.capture_launch(cap.graph)
+    return cap.graph, (engine, cur, step)
+
+
+def sm_clock():
+    out = subprocess.run(["nvidia-smi", "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True).stdout
+    return float(out.split()[0]) if out.strip() else float("nan")
+
+
+def time_interleaved(graphs, warmup_s=3.0):
+    """Round-robin replay; returns {name: per-segment ms/step}, SM clocks per round."""
+    any_graph = next(iter(graphs.values()))
+    t_end = time.perf_counter() + warmup_s
+    while time.perf_counter() < t_end:  # warm the GPU up (advances only this config's state)
+        wp.capture_launch(any_graph)
+        wp.synchronize()
+    samples = {n: [] for n in graphs}
+    clocks = []
     for _ in range((STEPS - 2) // SEGMENT):
-        wp.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(SEGMENT):
-            wp.capture_launch(graph)
-        wp.synchronize()
-        samples.append((time.perf_counter() - t0) / SEGMENT)
-    return np.array(samples)
+        for name, graph in graphs.items():
+            wp.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(SEGMENT):
+                wp.capture_launch(graph)
+            wp.synchronize()
+            samples[name].append((time.perf_counter() - t0) / SEGMENT * 1e3)
+        clocks.append(sm_clock())
+    return {n: np.array(v) for n, v in samples.items()}, np.array(clocks)
 
 
 def iters_graph(model, cfg):
@@ -102,19 +132,23 @@ def main():
         configs[f"fbsoc atol {atol:.0e}"] = H.variant(base, nr=dict(atol=atol, **fb), linear=dict(solver="gmres"),
                                                      compliance=nd, relaxation=ng)
     model = H.build_model()
-    print("graph-captured ms/step median [p10, p90] | NR iters mean over the run | "
+    # Warm-up replays advance the first config's state; give it a spare engine.
+    captured = {"warm-up": capture(model, next(iter(configs.values())))}
+    captured.update({name: capture(model, cfg) for name, cfg in configs.items()})
+    times, clocks = time_interleaved({n: g for n, (g, _alive) in captured.items()})
+    print(f"SM clock per round: median {np.median(clocks):.0f} MHz, range {clocks.min():.0f}-{clocks.max():.0f}")
+    print("graph-captured ms/step median [p10, p90] (interleaved) | NR iters mean over the run | "
           "first 44 steps: NR graph vs eager, max |x_graph - x_eager|")
     for name, cfg in configs.items():
-        t = run_graph(model, cfg)
+        t = times[name]
         it, xs_g = iters_graph(model, cfg)
         xs_e, it_e = run_eager(model, cfg)
         # One eager step precedes capture; capture records without executing,
         # so replay i is step i + 2, i.e. eager index i + 1.
         dx = np.abs(xs_g[:44] - xs_e[1:45]).max()
-        print(f"  {name:20s} {np.median(t) * 1e3:6.2f} ms [{np.percentile(t, 10) * 1e3:.2f}, "
-              f"{np.percentile(t, 90) * 1e3:.2f}] | NR {it.mean():4.1f} | first 44 steps: NR graph "
-              f"{it[:44].mean():4.1f} eager {it_e[1:45].mean():4.1f}, dx {dx * 1e3:.2f} mm", flush=True)
-
+        print(f"  {name:20s} {np.median(t):6.2f} ms [{np.percentile(t, 10):.2f}, {np.percentile(t, 90):.2f}] | "
+              f"NR {it.mean():4.1f} | first 44 steps: NR graph {it[:44].mean():4.1f} eager {it_e[1:45].mean():4.1f}, "
+              f"dx {dx * 1e3:.2f} mm", flush=True)
 
 if __name__ == "__main__":
     main()
