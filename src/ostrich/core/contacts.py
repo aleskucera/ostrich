@@ -99,6 +99,37 @@ def batch_contact_data_kernel(
         batched_contact_shape1[world_idx, slot] = shape_1
 
 
+@wp.kernel
+def clamp_contact_count_kernel(
+    capacity: wp.int32,
+    contact_count: wp.array(dtype=wp.int32),
+    dropped: wp.array(dtype=wp.int32),
+    warned: wp.array(dtype=wp.int32),
+):
+    """Cap each world's count at the capacity and record how many contacts did not fit.
+
+    batch_contact_data_kernel keeps counting past the capacity, but the per-pair reduction loops
+    up to the count, so an uncapped count reads past the end of the per-world arrays.
+    """
+    world_idx = wp.tid()
+    n = contact_count[world_idx]
+    if n <= capacity:
+        dropped[world_idx] = 0
+        return
+    contact_count[world_idx] = capacity
+    dropped[world_idx] = n - capacity
+    if wp.atomic_add(warned, 0, 1) == 0:
+        wp.printf(
+            "ostrich: world %d produced %d contacts but contacts.max_per_world is %d; %d were dropped "
+            "in arbitrary order before the per-pair reduction. Raise contacts.max_per_world "
+            "(warned once; see OstrichContacts.dropped).\n",
+            world_idx,
+            n,
+            capacity,
+            n - capacity,
+        )
+
+
 class OstrichContacts:
     def __init__(self, model: Model, max_contacts_per_world: int) -> None:
         # Newton's flat layout: [globals | world_0 | world_1 | ...].
@@ -119,6 +150,9 @@ class OstrichContacts:
 
         with wp.ScopedDevice(self.device):
             self.contact_count = wp.zeros(model.world_count, dtype=wp.int32)
+            # Contacts per world that did not fit in the last load_contact_data call.
+            self.dropped = wp.zeros(model.world_count, dtype=wp.int32)
+            self._overflow_warned = wp.zeros(1, dtype=wp.int32)
             self.contact_point0 = wp.zeros(
                 (model.world_count, max_contacts_per_world), dtype=wp.vec3
             )
@@ -172,5 +206,12 @@ class OstrichContacts:
                 self.contact_thickness0,
                 self.contact_thickness1,
             ],
+            device=self.device,
+        )
+        wp.launch(
+            kernel=clamp_contact_count_kernel,
+            dim=self.num_worlds,
+            inputs=[self.max_contacts],
+            outputs=[self.contact_count, self.dropped, self._overflow_warned],
             device=self.device,
         )
