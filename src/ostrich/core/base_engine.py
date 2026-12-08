@@ -190,12 +190,23 @@ class OstrichEngineBase(SolverBase):
                 self, self.config.linear.regularization
             )
 
-        self.cr_solver = PCRSolver(
-            max_iters=self.config.linear.max_iters,
-            batch_dim=self.dims.num_worlds,
-            vec_dim=self.dims.N_c,
-            device=self.device,
-        )
+        if self.config.linear.solver == "pcr_fused":
+            from ostrich.optim.pcr_fused import FusedPCRSolver
+
+            self.cr_solver = FusedPCRSolver(
+                max_iters=self.config.linear.max_iters,
+                batch_dim=self.dims.num_worlds,
+                vec_dim=self.dims.N_c,
+                n_bodies=self.dims.N_b,
+                device=self.device,
+            )
+        else:
+            self.cr_solver = PCRSolver(
+                max_iters=self.config.linear.max_iters,
+                batch_dim=self.dims.num_worlds,
+                vec_dim=self.dims.N_c,
+                device=self.device,
+            )
 
         if self.config.nr.contact_gap == "linear" and self.config.linesearch.enabled:
             raise ValueError("nr.contact_gap='linear' is not wired into the batched linesearch kernels")

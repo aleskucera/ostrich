@@ -214,8 +214,10 @@ class LinearSolverConfig:
     #                   step when solved exactly; preconditioner_type is
     #                   ignored (uses a 6x6 per-body block Jacobi).
     formulation: str = "compliance"
-    # "pcr" (symmetric, default) | "gmres" (Warp GMRES, any matrix; compliance
-    # formulation and num_worlds == 1 only). Required by
+    # "pcr" (symmetric, default) | "pcr_fused" (same PCR, one kernel launch
+    # per solve, one thread block per world; CUDA, Jacobi preconditioner,
+    # compliance formulation) | "gmres" (Warp GMRES, any matrix; compliance
+    # formulation and num_worlds == 1 only). gmres is required by
     # nr.friction_linearization="exact".
     solver: str = "pcr"
 
@@ -235,8 +237,13 @@ class LinearSolverConfig:
                 "linear.preconditioner_type must be 'jacobi' | 'per_body_pair', "
                 f"got {self.preconditioner_type!r}"
             )
-        if self.solver not in ("pcr", "gmres"):
-            raise ValueError(f"linear.solver must be 'pcr' | 'gmres', got {self.solver!r}")
+        if self.solver not in ("pcr", "pcr_fused", "gmres"):
+            raise ValueError(f"linear.solver must be 'pcr' | 'pcr_fused' | 'gmres', got {self.solver!r}")
+        if self.solver == "pcr_fused" and (
+            self.preconditioner_type != "jacobi" or self.formulation != "compliance"
+        ):
+            raise ValueError("linear.solver='pcr_fused' supports preconditioner_type='jacobi', "
+                             "formulation='compliance' only")
         if self.solver == "gmres" and self.formulation != "compliance":
             raise ValueError("linear.solver='gmres' supports formulation='compliance' only")
         if self.formulation not in ("compliance", "stiffness"):
