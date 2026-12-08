@@ -127,7 +127,8 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
         src = model.shape_source[f]
         if id(src) not in mesh_index:
             mesh_index[id(src)] = len(meshes)
-            meshes.append({"vertices": src.vertices.tolist(), "indices": src.indices.reshape(-1, 3).tolist()})
+            meshes.append({"vertices": src.vertices.tolist(), "indices": src.indices.reshape(-1, 3).tolist(),
+                           "edges": src.edges.tolist()})  # Newton's order; mesh-mesh contacts walk them
         return {"mesh": mesh_index[id(src)], "aabb_lower": aabb_lo[f].tolist(), "aabb_upper": aabb_hi[f].tolist(),
                 "voxel_resolution": voxels[f].tolist()}
 
