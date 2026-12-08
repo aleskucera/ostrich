@@ -118,10 +118,27 @@ class NewtonRaphsonConfig:
     # batched linesearch-candidate kernels ignore it (known gap; they always
     # run unrelaxed).
     w_relaxation: float = 0.5
+    # Newton linearisation of the friction rows:
+    #   "frozen" -- w held constant within an iteration, lagged one iteration
+    #               (symmetric matrix; default);
+    #   "exact"  -- w at the current iterate plus dw/dv_t, dw/dlambda_f,
+    #               dw/dlambda_n (isotropic cone without Stribeck; other
+    #               contacts stay frozen). Non-symmetric: needs
+    #               linear.solver="gmres"; w_relaxation is ignored (1.0).
+    friction_linearization: str = "frozen"
+    # Backtrack each Newton step on the lag-free residual ||F|| (w at the
+    # candidate iterate, w_relaxation forced to 1): alpha = 1, 1/2, ... until
+    # ||F|| decreases. Eager only (host sync per trial); overrides linesearch.
+    residual_backtracking: bool = False
 
     def __post_init__(self):
         if self.max_iters < 1:
             raise ValueError(f"nr.max_iters must be >= 1, got {self.max_iters}")
+        if self.friction_linearization not in ("frozen", "exact"):
+            raise ValueError(
+                "nr.friction_linearization must be 'frozen' | 'exact', "
+                f"got {self.friction_linearization!r}"
+            )
         if not (0.0 < self.w_relaxation <= 1.0):
             raise ValueError(
                 f"nr.w_relaxation must be in (0, 1], got {self.w_relaxation}"
@@ -158,6 +175,10 @@ class LinearSolverConfig:
     #                   step when solved exactly; preconditioner_type is
     #                   ignored (uses a 6x6 per-body block Jacobi).
     formulation: str = "compliance"
+    # "pcr" (symmetric, default) | "gmres" (Warp GMRES, any matrix; compliance
+    # formulation and num_worlds == 1 only). Required by
+    # nr.friction_linearization="exact".
+    solver: str = "pcr"
 
     def __post_init__(self):
         if self.max_iters < 1:
@@ -175,6 +196,10 @@ class LinearSolverConfig:
                 "linear.preconditioner_type must be 'jacobi' | 'per_body_pair', "
                 f"got {self.preconditioner_type!r}"
             )
+        if self.solver not in ("pcr", "gmres"):
+            raise ValueError(f"linear.solver must be 'pcr' | 'gmres', got {self.solver!r}")
+        if self.solver == "gmres" and self.formulation != "compliance":
+            raise ValueError("linear.solver='gmres' supports formulation='compliance' only")
         if self.formulation not in ("compliance", "stiffness"):
             raise ValueError(
                 "linear.formulation must be 'compliance' | 'stiffness', "
