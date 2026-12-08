@@ -217,8 +217,11 @@ class LinearSolverConfig:
     # "pcr" (symmetric, default) | "pcr_fused" (same PCR, one kernel launch
     # per solve, one thread block per world; CUDA, Jacobi preconditioner,
     # compliance formulation) | "gmres" (Warp GMRES, any matrix; compliance
-    # formulation and num_worlds == 1 only). gmres is required by
-    # nr.friction_linearization="exact".
+    # formulation and num_worlds == 1 only) | "gmres_fused" (the
+    # nr.friction_model GMRES in one launch per solve, one thread block per
+    # world; CUDA; wins on small systems, loses on large single-world ones,
+    # where Gram-Schmidt on one SM dominates). gmres or gmres_fused is
+    # required by nr.friction_linearization="exact" and nr.friction_model != "w".
     solver: str = "pcr"
 
     def __post_init__(self):
@@ -237,15 +240,17 @@ class LinearSolverConfig:
                 "linear.preconditioner_type must be 'jacobi' | 'per_body_pair', "
                 f"got {self.preconditioner_type!r}"
             )
-        if self.solver not in ("pcr", "pcr_fused", "gmres"):
-            raise ValueError(f"linear.solver must be 'pcr' | 'pcr_fused' | 'gmres', got {self.solver!r}")
+        if self.solver not in ("pcr", "pcr_fused", "gmres", "gmres_fused"):
+            raise ValueError(
+                f"linear.solver must be 'pcr' | 'pcr_fused' | 'gmres' | 'gmres_fused', got {self.solver!r}"
+            )
         if self.solver == "pcr_fused" and (
             self.preconditioner_type != "jacobi" or self.formulation != "compliance"
         ):
             raise ValueError("linear.solver='pcr_fused' supports preconditioner_type='jacobi', "
                              "formulation='compliance' only")
-        if self.solver == "gmres" and self.formulation != "compliance":
-            raise ValueError("linear.solver='gmres' supports formulation='compliance' only")
+        if self.solver in ("gmres", "gmres_fused") and self.formulation != "compliance":
+            raise ValueError(f"linear.solver={self.solver!r} supports formulation='compliance' only")
         if self.formulation not in ("compliance", "stiffness"):
             raise ValueError(
                 "linear.formulation must be 'compliance' | 'stiffness', "

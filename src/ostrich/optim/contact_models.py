@@ -552,7 +552,15 @@ class ContactModelSolver:
         self._ones = wp.ones((d.N_w, d.contact_count), dtype=wp.float32, device=dev)
         self._P_inv = wp.zeros((d.N_w, d.N_c), dtype=wp.float32, device=dev)
         self._dyn = wp.zeros((d.N_w, d.N_b), dtype=wp.spatial_vector, device=dev)
-        self.gmres = CapturableGMRES(d.N_c, max(engine.config.linear.max_iters, 1), dev)
+        m = max(engine.config.linear.max_iters, 1)
+        self.gmres = CapturableGMRES(d.N_c, m, dev)
+        # linear.solver="gmres_fused": the whole GMRES solve in one launch
+        # (optim/gmres_fused.py).
+        self.gmres_fused = None
+        if engine.config.linear.solver == "gmres_fused":
+            from ostrich.optim.gmres_fused import FusedContactGMRES
+
+            self.gmres_fused = FusedContactGMRES(d.N_w, d.N_c, d.N_b, m, dev)
 
     def _common(self):
         d = self.e.dims
@@ -611,6 +619,10 @@ class ContactModelSolver:
                           data.constr_body_idx.full, data.constr_active_mask.full, data.C_values.full,
                           self.G3, self.E3, *self._common(), cfg.linear.regularization],
                   outputs=[self._P_inv], device=e.device)
+        if self.gmres_fused is not None:
+            self.gmres_fused.solve(self, data.rhs, data.dconstr_force.full, self._P_inv,
+                                   cfg.linear.tol, cfg.linear.atol)
+            return
         n = d.N_c
         self.gmres.solve(self._matvec, self._P_inv.reshape((n,)), data.rhs.reshape((n,)),
                          data.dconstr_force.full.reshape((n,)), cfg.linear.tol, cfg.linear.atol)

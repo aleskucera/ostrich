@@ -213,8 +213,10 @@ class OstrichEngineBase(SolverBase):
         exact = self.config.nr.friction_linearization == "exact"
         model = self.config.nr.friction_model
         lag_free = exact or model != "w" or self.config.nr.residual_backtracking
-        if (exact or model != "w") and self.config.linear.solver != "gmres":
+        if (exact or model != "w") and self.config.linear.solver not in ("gmres", "gmres_fused"):
             raise ValueError("exact friction / friction_model != 'w' need linear.solver='gmres'")
+        if self.config.linear.solver == "gmres_fused" and (model == "w" or not wp.get_device(self.device).is_cuda):
+            raise ValueError("linear.solver='gmres_fused' needs nr.friction_model != 'w' and a CUDA device")
         # Config used inside the NR loop. Exact friction and residual
         # backtracking need w at the current iterate, so no under-relaxation
         # (w_relaxation = 1).
