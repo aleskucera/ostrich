@@ -102,8 +102,27 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
     aabb_lo, aabb_hi = model.shape_collision_aabb_lower.numpy(), model.shape_collision_aabb_upper.numpy()
     voxels = model._shape_voxel_resolution.numpy()
 
+    # Heightfields as the collision kernels read them (utils/heightfield.py HeightfieldData, scale
+    # baked in; elevations normalised to [0, 1], row-major).
+    heightfields = []
+    if getattr(model, "has_heightfields", False):
+        hf_index, hf_data = model.shape_heightfield_index.numpy(), model.heightfield_data.numpy()
+        hf_elev = model.heightfield_elevations.numpy()
+
     def mesh_fields(f):
-        if geo_type[f] != newton.GeoType.MESH or f not in colliding:
+        if f not in colliding:
+            return {}
+        if geo_type[f] == newton.GeoType.HFIELD:
+            d = hf_data[hf_index[f]]
+            n = int(d["nrow"]) * int(d["ncol"])
+            heightfields.append({
+                "nrow": int(d["nrow"]), "ncol": int(d["ncol"]), "hx": float(d["hx"]), "hy": float(d["hy"]),
+                "min_z": float(d["min_z"]), "max_z": float(d["max_z"]),
+                "elevation": hf_elev[int(d["data_offset"]): int(d["data_offset"]) + n].astype(float).tolist(),
+            })
+            return {"heightfield": len(heightfields) - 1, "aabb_lower": aabb_lo[f].tolist(),
+                    "aabb_upper": aabb_hi[f].tolist(), "voxel_resolution": voxels[f].tolist()}
+        if geo_type[f] != newton.GeoType.MESH:
             return {}
         src = model.shape_source[f]
         if id(src) not in mesh_index:
@@ -138,6 +157,7 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
             "joints": joints,
             "shapes": shapes,
             "meshes": meshes,
+            "heightfields": heightfields,
             "contact_pairs": contact_pairs,
             "initial_state": {"body_q": body_q.tolist(), "body_qd": body_qd.tolist()},
         }
