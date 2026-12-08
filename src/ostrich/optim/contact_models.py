@@ -4,7 +4,7 @@ All residuals are in velocity units, so ||F|| is comparable across models.
 Per contact k, with v_n = J_n u, v_t = J_t u (rows n, t1, t2), the Newton rows
 are written as
     G_k (J_n Δu, J_t Δu) + E_k (Δλ_n, Δλ_f) = -res_k        (3x3 blocks)
-and solved in compliance (Schur) form with Warp GMRES.
+and solved in compliance (Schur) form with GMRES (optim/capturable_gmres.py).
 
 Models (isotropic cone without Stribeck; other contacts keep the default rows):
 
@@ -22,7 +22,7 @@ Models (isotropic cone without Stribeck; other contacts keep the default rows):
               momentum residual is corrected here).
 
 k_n, k_t are the rows' inverse effective masses J M⁻¹ Jᵀ.
-Supports num_worlds == 1 (Warp GMRES is 1-D).
+Supports num_worlds == 1 (the GMRES is 1-D).
 """
 
 import warp as wp
@@ -33,10 +33,8 @@ from ostrich.constraints.friction_constraint import resolve_friction_frame
 from ostrich.constraints.friction_constraint import resolve_stribeck_params
 from ostrich.constraints.utils import compute_effective_mass
 from ostrich.mechanics import compute_spatial_momentum
-from ostrich.optim.exact_friction import _FlatOperator
-from ostrich.optim.exact_friction import _scale_kernel
 from ostrich.optim.system_operator import kernel_invM_Jt_matvec_direct
-from warp.optim.linear import gmres
+from ostrich.optim.capturable_gmres import CapturableGMRES
 
 MODEL_W_SMOOTH = wp.constant(1)
 MODEL_AC = wp.constant(2)
@@ -554,8 +552,7 @@ class ContactModelSolver:
         self._ones = wp.ones((d.N_w, d.contact_count), dtype=wp.float32, device=dev)
         self._P_inv = wp.zeros((d.N_w, d.N_c), dtype=wp.float32, device=dev)
         self._dyn = wp.zeros((d.N_w, d.N_b), dtype=wp.spatial_vector, device=dev)
-        self.A = _FlatOperator(d.N_c, dev, self._matvec)
-        self.M = _FlatOperator(d.N_c, dev, self._precond)
+        self.gmres = CapturableGMRES(d.N_c, max(engine.config.linear.max_iters, 1), dev)
 
     def _common(self):
         d = self.e.dims
@@ -598,12 +595,6 @@ class ContactModelSolver:
                           *self._common(), e.config.linear.regularization, x, y, alpha, beta],
                   outputs=[z], device=e.device)
 
-    def _precond(self, x, y, z, alpha, beta):
-        n = self.e.dims.N_c
-        wp.launch(_scale_kernel, dim=n,
-                  inputs=[self._P_inv.reshape((n,)), x.reshape((n,)), y.reshape((n,)), alpha, beta],
-                  outputs=[z.reshape((n,))], device=self.e.device)
-
     def solve(self):
         """Builds the rhs from data.res; writes data.dconstr_force."""
         e, d = self.e, self.e.dims
@@ -620,7 +611,6 @@ class ContactModelSolver:
                           data.constr_body_idx.full, data.constr_active_mask.full, data.C_values.full,
                           self.G3, self.E3, *self._common(), cfg.linear.regularization],
                   outputs=[self._P_inv], device=e.device)
-        data._dconstr_force.zero_()
-        gmres(self.A, data.rhs.reshape((d.N_c,)), data.dconstr_force.full.reshape((d.N_c,)),
-              tol=cfg.linear.tol, atol=cfg.linear.atol, maxiter=cfg.linear.max_iters,
-              restart=max(cfg.linear.max_iters, 1), M=self.M, use_cuda_graph=False)
+        n = d.N_c
+        self.gmres.solve(self._matvec, self._P_inv.reshape((n,)), data.rhs.reshape((n,)),
+                         data.dconstr_force.full.reshape((n,)), cfg.linear.tol, cfg.linear.atol)
