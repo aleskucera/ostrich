@@ -402,7 +402,10 @@ class WarmStartConfig:
 class ContactsConfig:
     """Contact-set sizing and per-pair reduction policy."""
 
-    max_per_world: int = 128
+    # Newton's contacts beyond this are dropped in GPU order before the per-pair reduction
+    # (OstrichContacts warns once). 128 overflowed with a dozen shapes resting on a mesh; 256
+    # costs no measurable step time on Helhest (1 and 64 worlds).
+    max_per_world: int = 256
     reduction: ContactReductionConfig = field(
         default_factory=ContactReductionConfig
     )
