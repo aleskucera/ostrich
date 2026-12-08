@@ -153,18 +153,21 @@ def _soc_sqrt(w: wp.vec3d):
 
 
 @wp.func
-def fbsoc_res_grad(mu: float, fn: float, f: wp.vec2, s: float, v: wp.vec2, dt: float, rho: float):
+def fbsoc_res_grad(mu: float, fn: float, f: wp.vec2, s: float, v: wp.vec2, dt: float, rho: float, cn: float, cf: float):
     """res (velocity units, rows n,t1,t2), G = ∂res/∂(v_n,v_t), E = ∂res/∂(λ_n,λ_f)."""
     m = wp.float64(mu)
     R = wp.float64(rho)
     ev = wp.float64(1.0e-6)
-    vx = wp.float64(v[0])
-    vy = wp.float64(v[1])
+    # cf: tangential compliance, elastic slip (c/dt) λ_f in velocity units, so a
+    # sticking contact's tangential force is pinned (not left free by rigid stick)
+    vx = wp.float64(v[0]) + wp.float64(cf) * wp.float64(f[0])
+    vy = wp.float64(v[1]) + wp.float64(cf) * wp.float64(f[1])
     vn = wp.sqrt(vx * vx + vy * vy + ev * ev)
     hx = vx / vn
     hy = vy / vn
     x = wp.vec3d(m * wp.float64(fn), wp.float64(f[0]), wp.float64(f[1]))
-    y = R * wp.vec3d(wp.float64(s) / wp.float64(dt) + m * vn, m * vx, m * vy)
+    # cn: contact compliance as a soft gap, s + c λ_n -> + (c/dt) λ_n in velocity units
+    y = R * wp.vec3d(wp.float64(s) / wp.float64(dt) + wp.float64(cn) * wp.float64(fn) + m * vn, m * vx, m * vy)
     eps = wp.float64(1.0e-6) * R
     w = _jsq(x) + _jsq(y) + wp.vec3d(eps * eps, wp.float64(0.0), wp.float64(0.0))
     sq = _soc_sqrt(w)
@@ -177,6 +180,9 @@ def fbsoc_res_grad(mu: float, fn: float, f: wp.vec2, s: float, v: wp.vec2, dt: f
     dy_dv = wp.mat33d(wp.float64(1.0), m * hx, m * hy, o, m, o, o, o, m)
     Gd = Dy * dy_dv
     Ed = Dx * wp.mat33d(m, o, o, o, wp.float64(1.0), o, o, o, wp.float64(1.0)) / R
+    Ed = Ed + Dy * wp.mat33d(wp.float64(cn), o, o, o, o, o, o, o, o)
+    cfd = wp.float64(cf)
+    Ed = Ed + Dy * dy_dv * wp.mat33d(o, o, o, o, cfd, o, o, o, cfd)
     res = phi / R
     G = wp.mat33(
         float(Gd[0, 0]), float(Gd[0, 1]), float(Gd[0, 2]),
@@ -189,6 +195,24 @@ def fbsoc_res_grad(mu: float, fn: float, f: wp.vec2, s: float, v: wp.vec2, dt: f
         float(Ed[2, 0]), float(Ed[2, 1]), float(Ed[2, 2]),
     )
     return wp.vec3(float(res[0]), float(res[1]), float(res[2])), G, E
+
+
+@wp.func
+def _surface_velocity(w: int, shape: int, body: int, pose_prev: wp.transform, p_local: wp.vec3, n_out: wp.vec3,
+                      belt_axis: wp.array(dtype=wp.vec3, ndim=2), belt_speed: wp.array(dtype=wp.float32, ndim=2),
+                      shape_vel_lin: wp.array(dtype=wp.vec3, ndim=2), shape_vel_ang: wp.array(dtype=wp.vec3, ndim=2),
+                      shape_vel_org: wp.array(dtype=wp.vec3, ndim=2)):
+    """World velocity of the material of `shape` at body-frame point p_local,
+    relative to its body (0 for static shapes and ordinary shapes)."""
+    u = wp.vec3(0.0)
+    if body < 0 or shape < 0:
+        return u
+    q = wp.transform_get_rotation(pose_prev)
+    u = wp.quat_rotate(q, shape_vel_lin[w, shape] + wp.cross(shape_vel_ang[w, shape], p_local - shape_vel_org[w, shape]))
+    s = belt_speed[w, shape]
+    if s != 0.0:
+        u = u + s * wp.cross(wp.quat_rotate(q, belt_axis[w, shape]), n_out)
+    return u
 
 
 # --------------------------------------------------------------------------
@@ -208,6 +232,13 @@ def contact_model_kernel(
     shape_mu_perp: wp.array(dtype=wp.float32, ndim=2),
     shape_mu_stiction_scale: wp.array(dtype=wp.float32, ndim=2),
     shape_v_stribeck: wp.array(dtype=wp.float32, ndim=2),
+    belt_axis: wp.array(dtype=wp.vec3, ndim=2),
+    belt_speed: wp.array(dtype=wp.float32, ndim=2),
+    shape_vel_lin: wp.array(dtype=wp.vec3, ndim=2),
+    shape_vel_ang: wp.array(dtype=wp.vec3, ndim=2),
+    shape_vel_org: wp.array(dtype=wp.vec3, ndim=2),
+    belt_body: wp.array(dtype=wp.int32, ndim=2),
+    belt_dir: wp.array(dtype=wp.vec3, ndim=2),
     contact_count: wp.array(dtype=wp.int32, ndim=1),
     contact_shape0: wp.array(dtype=wp.int32, ndim=2),
     contact_shape1: wp.array(dtype=wp.int32, ndim=2),
@@ -227,6 +258,8 @@ def contact_model_kernel(
     model: wp.int32,
     kappa: float,
     compliance_f: float,
+    compliance_n: float,
+    cf_fbsoc: float,
     fb_eps_sq: float,
     friction_mode: wp.int32,
     linear: wp.int32,
@@ -238,6 +271,8 @@ def contact_model_kernel(
     res_f: wp.array(dtype=wp.float32, ndim=2),
     res_d: wp.array(dtype=wp.spatial_vector, ndim=2),
     J_n: wp.array(dtype=wp.spatial_vector, ndim=3),
+    body_idx_n: wp.array(dtype=wp.int32, ndim=3),
+    body_idx_f: wp.array(dtype=wp.int32, ndim=3),
 ):
     w_idx, k = wp.tid()
     i0 = 2 * k
@@ -313,9 +348,54 @@ def contact_model_kernel(
     v = wp.vec2(wp.dot(J1_0, vel0) + wp.dot(J1_1, vel1), wp.dot(J2_0, vel0) + wp.dot(J2_1, vel1))
     lam = wp.vec2(force_f[w_idx, i0], force_f[w_idx, i1])
     fn = force_n[w_idx, k]
+    # Moving surfaces (prescribed motion of a shape relative to its body):
+    # material velocity u at the contact point, from
+    #   - a moving shape: u = R (v_s + w_s x (p - o_s))  (shape_vel_lin/ang/org, body frame),
+    #   - a conveyor surface: u += s (a x n_out)  (belt_speed s, belt_axis a; n_out = -n for
+    #     shape0, +n for shape1).
+    # u is constant within the step, so it only shifts the residual (G, E unchanged):
+    # the friction rows see the slip v_t + J_f (u0, 0) + J_f (u1, 0), the normal row the
+    # predicted gap + dt J_n (u, 0) (a moving shape advances by u dt during the step).
+    u0 = _surface_velocity(w_idx, shape0, body0, pose0_prev, p0l, -n, belt_axis, belt_speed, shape_vel_lin, shape_vel_ang, shape_vel_org)
+    u1 = _surface_velocity(w_idx, shape1, body1, pose1_prev, p1l, n, belt_axis, belt_speed, shape_vel_lin, shape_vel_ang, shape_vel_org)
+    # Driven belt: shape with belt_body[shape] = B >= 0 whose material moves at
+    # s t (t = belt_dir, body frame), s = B's world-x velocity (B: a slider body
+    # whose joint drive is the motor). A contact of such a shape with a static
+    # shape takes B into its free slot with columns c = J_row(belt side).(R t, 0)
+    # on B's v_x, so s is an unknown of the solve and the contact force acts on
+    # the belt. (Against a dynamic body: the lagged s in shape_vel_lin is used.)
+    bB = int(-1)
+    slotB = int(0)
+    dirw = wp.vec3(0.0)
+    if body0 >= 0 and body1 < 0:
+        if belt_body[w_idx, shape0] >= 0:
+            bB = belt_body[w_idx, shape0]
+            slotB = 1
+            dirw = wp.quat_rotate(wp.transform_get_rotation(pose0_prev), belt_dir[w_idx, shape0])
+            u0 = wp.vec3(0.0)
+    if body1 >= 0 and body0 < 0:
+        if belt_body[w_idx, shape1] >= 0:
+            bB = belt_body[w_idx, shape1]
+            slotB = 0
+            dirw = wp.quat_rotate(wp.transform_get_rotation(pose1_prev), belt_dir[w_idx, shape1])
+            u1 = wp.vec3(0.0)
+    tw0 = wp.spatial_vector(u0, wp.vec3(0.0))
+    tw1 = wp.spatial_vector(u1, wp.vec3(0.0))
+    sB = float(0.0)
+    cB = wp.vec3(0.0)  # (normal, friction 1, friction 2) columns on s
+    if bB >= 0:
+        sB = body_vel[w_idx, bB][0]
+        twd = wp.spatial_vector(dirw, wp.vec3(0.0))
+        if slotB == 1:
+            cB = wp.vec3(wp.dot(Jn0, twd), wp.dot(J1_0, twd), wp.dot(J2_0, twd))
+        else:
+            cB = wp.vec3(wp.dot(Jn1, twd), wp.dot(J1_1, twd), wp.dot(J2_1, twd))
     if not fric:
         v = wp.vec2(0.0, 0.0)
         lam = wp.vec2(0.0, 0.0)
+    else:
+        v = v + wp.vec2(wp.dot(J1_0, tw0) + wp.dot(J1_1, tw1), wp.dot(J2_0, tw0) + wp.dot(J2_1, tw1))
+        v = v + sB * wp.vec2(cB[1], cB[2])
 
     if model == MODEL_FBSOC:
         kn = compute_effective_mass(pose0_prev, pose1_prev, Jn0, Jn1, m_inv0, I_inv0, m_inv1, I_inv1, body0, body1)
@@ -336,7 +416,21 @@ def contact_model_kernel(
         if body1 >= 0:
             wp.atomic_add(res_d, w_idx, body1, corr * Jn1)
         rho = 1.0 / (dt * kn)
-        res, G, E = fbsoc_res_grad(mu_x, fn, lam, sd, v, dt, rho)
+        # sd above stays as the engine's gap (corr undoes the engine's own φ_c);
+        # the residual sees the moving-surface advance too.
+        sd_m = sd + dt * (wp.dot(Jn0, tw0) + wp.dot(Jn1, tw1)) + dt * cB[0] * sB
+        if bB >= 0:
+            eN = wp.spatial_vector(cB[0], 0.0, 0.0, 0.0, 0.0, 0.0)
+            e1 = wp.spatial_vector(cB[1], 0.0, 0.0, 0.0, 0.0, 0.0)
+            e2 = wp.spatial_vector(cB[2], 0.0, 0.0, 0.0, 0.0, 0.0)
+            wp.atomic_add(res_d, w_idx, bB, -dt * (fn * eN + lam[0] * e1 + lam[1] * e2))
+            body_idx_n[w_idx, k, slotB] = bB
+            body_idx_f[w_idx, i0, slotB] = bB
+            body_idx_f[w_idx, i1, slotB] = bB
+            if linear != 0 and fric:
+                J_f[w_idx, i0, slotB] = e1
+                J_f[w_idx, i1, slotB] = e2
+        res, G, E = fbsoc_res_grad(mu_x, fn, lam, sd_m, v, dt, rho, compliance_n / dt, cf_fbsoc / dt)
         res_n[w_idx, k] = res[0]
         if fric:
             res_f[w_idx, i0] = res[1]
@@ -344,6 +438,8 @@ def contact_model_kernel(
         if linear != 0:
             J_n[w_idx, k, 0] = Jn0
             J_n[w_idx, k, 1] = Jn1
+            if bB >= 0:
+                J_n[w_idx, k, slotB] = wp.spatial_vector(cB[0], 0.0, 0.0, 0.0, 0.0, 0.0)
             G3[w_idx, k] = G
             E3[w_idx, k] = E
         return
@@ -551,6 +647,23 @@ class ContactModelSolver:
         self.E3 = wp.zeros((d.N_w, d.contact_count), dtype=wp.mat33, device=dev)
         self._ones = wp.ones((d.N_w, d.contact_count), dtype=wp.float32, device=dev)
         self._P_inv = wp.zeros((d.N_w, d.N_c), dtype=wp.float32, device=dev)
+        # Conveyor (belt) surfaces, per shape: axis in the body frame and speed
+        # (m/s, positive = material moves along a x n_out). Zero = ordinary shape.
+        n_s = engine.ostrich_model.shape_material_mu.shape[1]
+        # Tangential compliance of the fbsoc rows (m/N, elastic slip c λ_f per step).
+        # Separate from compliance.friction (whose default 1e-8 is tuned for the w
+        # model); prototype knob, 0 = rigid stick.
+        self.cf_fbsoc = 0.0
+        self.belt_axis = wp.zeros((d.N_w, n_s), dtype=wp.vec3, device=dev)
+        self.belt_speed = wp.zeros((d.N_w, n_s), dtype=wp.float32, device=dev)
+        # Moving shapes: velocity of the shape relative to its body (body frame):
+        # origin velocity, angular velocity, and the origin it refers to.
+        self.shape_vel_lin = wp.zeros((d.N_w, n_s), dtype=wp.vec3, device=dev)
+        self.shape_vel_ang = wp.zeros((d.N_w, n_s), dtype=wp.vec3, device=dev)
+        self.shape_vel_org = wp.zeros((d.N_w, n_s), dtype=wp.vec3, device=dev)
+        # Driven belts: slider body per belt shape (-1 = none) and belt direction (body frame).
+        self.belt_body = wp.full((d.N_w, n_s), -1, dtype=wp.int32, device=dev)
+        self.belt_dir = wp.zeros((d.N_w, n_s), dtype=wp.vec3, device=dev)
         self._dyn = wp.zeros((d.N_w, d.N_b), dtype=wp.spatial_vector, device=dev)
         m = max(engine.config.linear.max_iters, 1)
         self.gmres = CapturableGMRES(d.N_c, m, dev)
@@ -577,14 +690,16 @@ class ContactModelSolver:
             inputs=[data.body_vel, data.body_pose, data.body_pose_prev, m.body_com, m.body_inv_mass,
                     m.body_inv_inertia, m.shape_body, m.shape_material_mu, m.shape_friction_axis_local,
                     m.shape_mu_perp, m.shape_mu_stiction_scale, m.shape_v_stribeck,
-                    c.contact_count, c.contact_shape0, c.contact_shape1, c.contact_point0, c.contact_point1,
+                    self.belt_axis, self.belt_speed, self.shape_vel_lin, self.shape_vel_ang,
+                    self.shape_vel_org, self.belt_body, self.belt_dir, c.contact_count, c.contact_shape0, c.contact_shape1, c.contact_point0, c.contact_point1,
                     c.contact_thickness0, c.contact_thickness1, c.contact_normal,
                     data.constr_force.n, data.constr_force.f, data.J_values.f, data.constr_active_mask.f,
                     data.C_values.n, data.C_values.f, sigma, data.dt, self.model,
-                    cfg.nr.friction_smoothing, cfg.compliance.friction,
+                    cfg.nr.friction_smoothing, cfg.compliance.friction, cfg.compliance.contact, self.cf_fbsoc,
                     cfg.compliance.contact_fb_smooth_eps_sq, cfg.relaxation.friction_mode, int(linear),
                     int(cfg.nr.contact_gap == "linear")],
-            outputs=[self.G3, self.E3, data.res.c.n, data.res.c.f, data.res.d_spatial, data.J_values.n],
+            outputs=[self.G3, self.E3, data.res.c.n, data.res.c.f, data.res.d_spatial, data.J_values.n,
+                     data.constr_body_idx.n, data.constr_body_idx.f],
             device=e.device,
         )
         data.res.sync_to_float()
