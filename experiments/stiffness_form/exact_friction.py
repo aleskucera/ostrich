@@ -69,6 +69,8 @@ def true_residual(engine, contacts_unused=None):
     saved_w = wp.clone(data.friction_w)
     wp.copy(dest=data._constr_force_prev_iter, src=data._constr_force)
     compute_residual(engine.ostrich_model, engine.ostrich_contacts, data, cfg, engine.dims)
+    if engine.contact_model is not None:  # the configured friction model's residual
+        engine.contact_model.apply(linear=False)
     F = data._res.numpy()[0]
     wp.copy(dest=data._constr_force_prev_iter, src=saved_prev)
     wp.copy(dest=data.friction_w, src=saved_w)

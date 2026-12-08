@@ -126,10 +126,32 @@ class NewtonRaphsonConfig:
     #               contacts stay frozen). Non-symmetric: needs
     #               linear.solver="gmres"; w_relaxation is ignored (1.0).
     friction_linearization: str = "frozen"
+    # Newton linearisation of the normal-contact rows:
+    #   "frozen" -- drops lambda_n * d(phi_c)/d(lambda_n) from the force
+    #               derivative (default);
+    #   "exact"  -- restores it by rescaling C_n (stays symmetric; any solver).
+    contact_linearization: str = "frozen"
+    # Friction model, exact Newton rows, solved with linear.solver="gmres"
+    # (see optim/contact_models.py):
+    #   "w"        -- the default w model (linearised per friction_linearization);
+    #   "w_smooth" -- w model with a smoothed cone clip (width friction_smoothing);
+    #   "ac"       -- Alart-Curnier projection form;
+    #   "fbsoc"    -- Fischer-Burmeister second-order cone, also replaces the
+    #                 normal FB row (needs contact_linearization="frozen").
+    friction_model: str = "w"
+    friction_smoothing: float = 0.05
     # Backtrack each Newton step on the lag-free residual ||F|| (w at the
     # candidate iterate, w_relaxation forced to 1): alpha = 1, 1/2, ... until
     # ||F|| decreases. Eager only (host sync per trial); overrides linesearch.
     residual_backtracking: bool = False
+    # Non-monotone backtracking (Grippo-Lampariello-Lucidi): accept alpha when
+    # ||F|| is below the max over the last `backtracking_memory` accepted
+    # iterates of this timestep (including the start). 1 = monotone.
+    backtracking_memory: int = 1
+    # Watchdog line search (needs residual_backtracking): full steps until W
+    # of them in a row fail to beat the best ||F|| of this timestep, then back
+    # to the best iterate and one monotone backtracking step. 0 = off.
+    watchdog_steps: int = 0
 
     def __post_init__(self):
         if self.max_iters < 1:
@@ -138,6 +160,17 @@ class NewtonRaphsonConfig:
             raise ValueError(
                 "nr.friction_linearization must be 'frozen' | 'exact', "
                 f"got {self.friction_linearization!r}"
+            )
+        if self.friction_model not in ("w", "w_smooth", "ac", "fbsoc"):
+            raise ValueError(f"nr.friction_model must be w | w_smooth | ac | fbsoc, got {self.friction_model!r}")
+        if self.friction_model == "fbsoc" and self.contact_linearization != "frozen":
+            raise ValueError("nr.friction_model='fbsoc' replaces the normal row: use contact_linearization='frozen'")
+        if self.backtracking_memory < 1:
+            raise ValueError(f"nr.backtracking_memory must be >= 1, got {self.backtracking_memory}")
+        if self.contact_linearization not in ("frozen", "exact"):
+            raise ValueError(
+                "nr.contact_linearization must be 'frozen' | 'exact', "
+                f"got {self.contact_linearization!r}"
             )
         if not (0.0 < self.w_relaxation <= 1.0):
             raise ValueError(

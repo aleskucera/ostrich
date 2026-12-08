@@ -37,6 +37,8 @@ from .model import OstrichModel
 from .residual import compute_residual
 from .residual import compute_residual_gradient
 from .newton_step import apply_standard_newton_step
+from ostrich.constraints.contact_exact import contact_exact_scale_kernel
+from ostrich.constraints.contact_exact import contact_unscale_kernel
 from ostrich.mechanics import integrate_body_pose_kernel
 from .force_projection import project_contact_forces_kernel
 
@@ -196,9 +198,10 @@ class OstrichEngineBase(SolverBase):
         )
 
         exact = self.config.nr.friction_linearization == "exact"
-        lag_free = exact or self.config.nr.residual_backtracking
-        if exact and self.config.linear.solver != "gmres":
-            raise ValueError("nr.friction_linearization='exact' needs linear.solver='gmres'")
+        model = self.config.nr.friction_model
+        lag_free = exact or model != "w" or self.config.nr.residual_backtracking
+        if (exact or model != "w") and self.config.linear.solver != "gmres":
+            raise ValueError("exact friction / friction_model != 'w' need linear.solver='gmres'")
         # Config used inside the NR loop. Exact friction and residual
         # backtracking need w at the current iterate, so no under-relaxation
         # (w_relaxation = 1).
@@ -212,9 +215,23 @@ class OstrichEngineBase(SolverBase):
             self._bt_f0_sq = wp.zeros((self.dims.N_w,), dtype=wp.float32, device=dev)
             self._bt_vel0 = wp.zeros_like(self.data.body_vel)
             self._bt_lam0 = wp.zeros_like(self.data._constr_force)
+            self._wd_vel = wp.zeros_like(self.data.body_vel)
+            self._wd_lam = wp.zeros_like(self.data._constr_force)
+
+        self._contact_sigma = None
+        if self.config.nr.contact_linearization == "exact":
+            self._contact_sigma = wp.ones(
+                (self.dims.N_w, self.dims.contact_count), dtype=wp.float32, device=self.device
+            )
+
+        self.contact_model = None
+        if model != "w":
+            from ostrich.optim.contact_models import ContactModelSolver
+
+            self.contact_model = ContactModelSolver(self, model)
 
         self.gmres_solver = None
-        if self.config.linear.solver == "gmres":
+        if self.config.linear.solver == "gmres" and self.contact_model is None:
             from ostrich.optim.exact_friction import ExactFrictionSolver
 
             self.gmres_solver = ExactFrictionSolver(self)
@@ -503,12 +520,21 @@ class OstrichEngineBase(SolverBase):
             compute_linear_system(
                 self.ostrich_model, self.ostrich_contacts, self.data, self._nr_config, self.dims
             )
+            if self._contact_sigma is not None:
+                self._contact_exact_scale()
+            if self.contact_model is not None:
+                self.contact_model.apply(linear=True)
             if self.config.nr.residual_backtracking:
                 # data.res now holds F(x_k) with w at x_k.
                 self.data.tiled_sq_norm.compute(self.data.res.full, self._bt_f0_sq)
             if per_component:
                 prof.record_boundary(1, slot_idx)
-            if self.gmres_solver is not None:
+            if self.contact_model is not None:
+                self.contact_model.solve()
+                compute_dbody_qd_from_dbody_lambda(
+                    self.ostrich_model, self.data, self.config, self.dims
+                )
+            elif self.gmres_solver is not None:
                 if per_component:
                     prof.record_boundary(2, slot_idx)
                 self.gmres_solver.assemble(
@@ -544,6 +570,12 @@ class OstrichEngineBase(SolverBase):
                     self.ostrich_model, self.data, self.config, self.dims
                 )
 
+            if self._contact_sigma is not None:
+                # Solved for mu = sigma * dlambda_n; recover dlambda_n.
+                wp.launch(contact_unscale_kernel, dim=(self.dims.N_w, self.dims.contact_count),
+                          inputs=[self._contact_sigma], outputs=[self.data.dconstr_force.n],
+                          device=self.device)
+
             if per_component:
                 prof.record_boundary(3, slot_idx)
 
@@ -555,12 +587,14 @@ class OstrichEngineBase(SolverBase):
                 )
             else:
                 apply_standard_newton_step(self.ostrich_model, self.data, self.dims)
-                if self.config.nr.friction_linearization == "exact":
+                if self.config.nr.friction_linearization == "exact" or self.contact_model is not None:
                     # Residual with w at the new iterate, not lagged.
                     wp.copy(dest=self.data._constr_force_prev_iter, src=self.data._constr_force)
                 compute_residual(
                     self.ostrich_model, self.ostrich_contacts, self.data, self._nr_config, self.dims
                 )
+                if self.contact_model is not None:
+                    self.contact_model.apply(linear=False)
                 self.data.tiled_sq_norm.compute(self.data.res.full, self.data.res_norm_sq)
             if per_component:
                 prof.record_boundary(4, slot_idx)
@@ -572,6 +606,8 @@ class OstrichEngineBase(SolverBase):
                 prof.record_boundary(5, slot_idx)
 
         # Run the NR loop
+        self._bt_hist = []
+        self._wd = None
         self.data.keep_running.fill_(1)
         self.data.iter_count.zero_()
         if per_component:
@@ -609,42 +645,98 @@ class OstrichEngineBase(SolverBase):
             kernel=increment_timestep_kernel, dim=(1,), inputs=[self.timestep], device=self.device
         )
 
+    def _contact_exact_scale(self):
+        m, c, data = self.ostrich_model, self.ostrich_contacts, self.data
+        wp.launch(
+            contact_exact_scale_kernel,
+            dim=(self.dims.N_w, self.dims.contact_count),
+            inputs=[data.body_pose, data.body_pose_prev, data.constr_force.n, m.body_com,
+                    m.body_inv_mass, m.body_inv_inertia, m.shape_body, c.contact_count,
+                    c.contact_shape0, c.contact_shape1, c.contact_point0, c.contact_point1,
+                    c.contact_thickness0, c.contact_thickness1, c.contact_normal, data.dt,
+                    self.config.compliance.contact_fb_smooth_eps_sq,
+                    self.config.relaxation.contact_mode],
+            outputs=[data.C_values.n, self._contact_sigma],
+            device=self.device,
+        )
+
+    def _bt_eval(self, vel_base, lam_base, alpha):
+        """x = (vel_base, lam_base) + alpha dx (alpha=0: x = base); F at x with
+        w at x. Returns ||F||^2 (host sync)."""
+        d, dims = self.data, self.dims
+        wp.launch(_axpy_spatial_kernel, dim=(dims.N_w, dims.N_b),
+                  inputs=[vel_base, d.dbody_vel, alpha], outputs=[d.body_vel], device=self.device)
+        wp.launch(_axpy_float_kernel, dim=(dims.N_w, dims.N_c),
+                  inputs=[lam_base, d._dconstr_force, alpha], outputs=[d._constr_force],
+                  device=self.device)
+        wp.launch(integrate_body_pose_kernel, dim=(dims.N_w, dims.N_b),
+                  inputs=[d.body_vel, d.body_pose_prev, self.ostrich_model.body_com, d.dt],
+                  outputs=[d.body_pose], device=self.device)
+        wp.copy(dest=d._constr_force_prev_iter, src=d._constr_force)
+        compute_residual(self.ostrich_model, self.ostrich_contacts, d, self._nr_config, self.dims)
+        if self.contact_model is not None:
+            self.contact_model.apply(linear=False)
+        d.tiled_sq_norm.compute(d.res.full, d.res_norm_sq)
+        return float(d.res_norm_sq.numpy().max())
+
     def _residual_backtracking_step(self):
         """x <- x + alpha dx with alpha = 1, 1/2, ... (up to 10 halvings): the
-        first alpha that lowers the lag-free ||F||; if none does, the trial
-        with the lowest ||F||. Syncs to the host every trial, so eager
-        execution only."""
-        d, dims = self.data, self.dims
+        first alpha whose lag-free ||F|| is below the reference (max of the
+        last `backtracking_memory` accepted values); if none is, the trial
+        with the lowest ||F||. With nr.watchdog_steps = W > 0, a watchdog
+        (Chamberlain et al. 1982) instead: full steps while ||F|| keeps
+        beating the best iterate of this timestep within W steps; otherwise
+        return to the best iterate and backtrack monotonically from it once.
+        Syncs to the host every trial, so eager execution only."""
+        d = self.data
         f0 = float(self._bt_f0_sq.numpy().max())
         wp.copy(dest=self._bt_vel0, src=d.body_vel)
         wp.copy(dest=self._bt_lam0, src=d._constr_force)
+        W = self.config.nr.watchdog_steps
+        if W > 0:
+            wd = self._wd
+            if wd is None:
+                wd = self._wd = dict(best=f0, count=0, monotone=False)
+                wp.copy(dest=self._wd_vel, src=d.body_vel)
+                wp.copy(dest=self._wd_lam, src=d._constr_force)
+            if not wd["monotone"]:
+                f = self._bt_eval(self._bt_vel0, self._bt_lam0, 1.0)
+                if f < wd["best"]:
+                    wd["best"], wd["count"] = f, 0
+                    wp.copy(dest=self._wd_vel, src=d.body_vel)
+                    wp.copy(dest=self._wd_lam, src=d._constr_force)
+                else:
+                    wd["count"] += 1
+                    if wd["count"] >= W:
+                        # Give up on this excursion: back to the best iterate;
+                        # the next iteration backtracks monotonically from it.
+                        self._bt_eval(self._wd_vel, self._wd_lam, 0.0)
+                        wd["count"], wd["monotone"] = 0, True
+                return
+            f_ref = wd["best"]  # here x is the best iterate, so f_ref == f0
+        else:
+            if not self._bt_hist:
+                self._bt_hist.append(f0)
+            f_ref = max(self._bt_hist[-self.config.nr.backtracking_memory:])
         best_alpha, best_f = 1.0, float("inf")
         alpha = 1.0
-        for trial in range(12):
-            if trial == 11:
-                alpha = best_alpha  # nothing decreased ||F||: redo the best trial
-            wp.launch(_axpy_spatial_kernel, dim=(dims.N_w, dims.N_b),
-                      inputs=[self._bt_vel0, d.dbody_vel, alpha], outputs=[d.body_vel],
-                      device=self.device)
-            wp.launch(_axpy_float_kernel, dim=(dims.N_w, dims.N_c),
-                      inputs=[self._bt_lam0, d._dconstr_force, alpha], outputs=[d._constr_force],
-                      device=self.device)
-            wp.launch(integrate_body_pose_kernel, dim=(dims.N_w, dims.N_b),
-                      inputs=[d.body_vel, d.body_pose_prev, self.ostrich_model.body_com, d.dt],
-                      outputs=[d.body_pose], device=self.device)
-            wp.copy(dest=d._constr_force_prev_iter, src=d._constr_force)
-            compute_residual(
-                self.ostrich_model, self.ostrich_contacts, d, self._nr_config, self.dims
-            )
-            d.tiled_sq_norm.compute(d.res.full, d.res_norm_sq)
-            if trial == 11:
-                break
-            f = float(d.res_norm_sq.numpy().max())
-            if f < f0:
+        for trial in range(11):
+            f = self._bt_eval(self._bt_vel0, self._bt_lam0, alpha)
+            if f < f_ref:
                 break
             if f < best_f:
                 best_alpha, best_f = alpha, f
             alpha *= 0.5
+        else:
+            f = self._bt_eval(self._bt_vel0, self._bt_lam0, best_alpha)  # nothing decreased: best trial
+        if W > 0:
+            wd["monotone"] = False
+            if f < wd["best"]:
+                wd["best"] = f
+                wp.copy(dest=self._wd_vel, src=d.body_vel)
+                wp.copy(dest=self._wd_lam, src=d._constr_force)
+        else:
+            self._bt_hist.append(f)
 
     def step_backward(self):
         from ostrich.adjoint import adjoint_regularize_compliance_kernel
