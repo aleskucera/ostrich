@@ -23,7 +23,7 @@ struct BodyRef {
   Transform pose_prev;  // start-of-step pose
   Spatial vel = Spatial::Zero();
   double inv_mass = 0.0;
-  Mat3 inv_inertia_body = Mat3::Zero();
+  Mat3 inv_inertia_prev = Mat3::Zero();  // world inverse inertia at pose_prev
   Vec3 com = Vec3::Zero();
 };
 

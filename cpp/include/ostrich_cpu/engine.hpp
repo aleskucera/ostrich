@@ -105,6 +105,7 @@ class Engine {
   Eigen::VectorXd lambda_, lambda_prev_, dlambda_, residual_;
   std::vector<Vec2> friction_w_;
   std::vector<Spatial> h_d_, du_;
+  std::vector<Mat3> inv_inertia_prev_;  // world inverse inertia at the start-of-step poses
   Eigen::VectorXd h_c_;
   std::vector<Row> rows_;
 };

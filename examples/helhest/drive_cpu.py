@@ -5,13 +5,19 @@ Build the module first:
 
     cmake -S cpp -B cpp/build-py -G Ninja -DOSTRICH_CPU_PYTHON=ON -DOSTRICH_CPU_TESTS=OFF \\
           -DPython_EXECUTABLE=$(which python) && cmake --build cpp/build-py
-    python examples/helhest/drive_cpu.py
+    python examples/helhest/drive_cpu.py             # stairs, ramp and boulders
+    python examples/helhest/drive_cpu.py --surface   # the triangle-mesh terrain of surface_drive.py
 
-The course is the one in control.py (static boxes); obstacles use mu = 0.7. The C++ collision
-handles an infinite plane against spheres, boxes and cylinders, and boxes and cylinders against
-each other (cpp/include/ostrich_cpu/collision.hpp).
+The course is the one in control.py (static boxes); obstacles use mu = 0.7. --surface uses
+assets/surface.obj placed as in surface_drive.py, but with a 0.1 m contact gap where
+surface_drive.py uses 0.5 m: about 25% faster, and the robot still moves only ~2 cm per step.
+The gap changes how far the robot slides sideways on the slope (--gap 0.5 reproduces
+surface_drive.py). The C++ collision handles an infinite plane
+against spheres, boxes and cylinders, and boxes, cylinders and triangle meshes against boxes and
+cylinders (cpp/include/ostrich_cpu/collision.hpp).
 """
 
+import argparse
 import pathlib
 import random
 import sys
@@ -26,6 +32,7 @@ sys.path.insert(0, str(ROOT / "tests" / "cpu_parity"))
 sys.path.insert(0, str(ROOT / "examples"))
 
 from harness import import_cpu_module  # noqa: E402
+from helhest.common import ASSETS_DIR  # noqa: E402
 from helhest.common import create_helhest_model  # noqa: E402
 from ostrich.core.model_builder import OstrichModelBuilder  # noqa: E402
 from ostrich.export import export_model  # noqa: E402
@@ -66,6 +73,23 @@ def build():
     return b.finalize_replicated(num_worlds=1, gravity=-9.81)
 
 
+def build_surface(gap=0.1):
+    """Helhest on the surface.obj terrain mesh, placed and scaled as in surface_drive.py."""
+    import openmesh
+
+    b = OstrichModelBuilder()
+    b.rigid_gap = gap
+    create_helhest_model(b, xform=wp.transform(wp.vec3(-1.5, 0.0, 1.7), wp.quat_identity()),
+                         control_mode="velocity", k_p=150.0, k_d=0.0)
+    surface = openmesh.read_trimesh(str(ASSETS_DIR / "surface.obj"))
+    points = np.array(surface.points()) * np.array([6.0, 6.0, 4.0]) + np.array([0.0, 0.0, 0.05])
+    indices = np.array(surface.face_vertex_indices(), dtype=np.int32).flatten()
+    terrain = newton.ModelBuilder()  # a global shape (world -1), as in surface_drive.py
+    terrain.add_shape_mesh(body=-1, mesh=newton.Mesh(points, indices),
+                           cfg=newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.5))
+    return b.finalize_replicated(num_worlds=1, gravity=-9.81, global_builder=terrain)
+
+
 def wheel_targets(viewer):
     left = right = 0.0
     if viewer.is_key_down("i"):
@@ -84,8 +108,12 @@ def wheel_targets(viewer):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--surface", action="store_true", help="drive on the surface.obj terrain mesh")
+    parser.add_argument("--gap", type=float, default=0.1, help="contact gap on the surface [m] (default 0.1)")
+    args = parser.parse_args()
     cpu = import_cpu_module()
-    model = build()
+    model = build_surface(args.gap) if args.surface else build()
     cpu_model = cpu.parse_model(export_model(model))
     engine = cpu.Engine(cpu_model)  # default config, matching the Warp engine's defaults
 

@@ -283,15 +283,19 @@ q, u = engine.step(q, u, target_vel, dt=0.01, contacts=c)     # injected Warp co
 
    | scene | C++ PCR | C++ direct | Warp + CUDA graph | Warp GPU, no graph | Warp CPU |
    |---|---|---|---|---|---|
-   | turn, flat ground (6 contacts) | 0.14 ms | 0.16 ms | 8.7 ms* | 71 ms* | 59 ms* |
-   | step and ramp (11 contacts) | 0.15 ms | 0.19 ms | 8.1 ms* | 62 ms* | 53 ms* |
-   | terrain mesh (24 contacts) | 0.47 ms | 0.63 ms | 9.4 ms | | |
+   | turn, flat ground (6 contacts) | 0.14 ms | 0.17 ms | 8.7 ms* | 71 ms* | 59 ms* |
+   | step and ramp (11 contacts) | 0.14 ms | 0.25 ms | 8.1 ms* | 62 ms* | 53 ms* |
+   | bumpy terrain mesh (24 contacts) | 0.28 ms | 0.54 ms | 9.4 ms | | |
+   | surface.obj, rigid_gap 0.5 (32 contacts) | 0.66 ms | 1.48 ms | 9.2 ms | | |
 
    \* on battery; an earlier mains-powered run gave 4.5 ms for the graph on flat ground, so the
-   C++ engine is ~20-55x faster than the graph. Collision itself is 0.6 us (flat), 4.6 us
-   (boxes) and 0.12 ms (mesh: the convex path once per triangle near each wheel) of these. p99 is 2-3x the median (steps
-   that run all Newton iterations). Not optimised yet: every Newton iteration rebuilds the dense
-   Jacobian and allocates.
+   C++ engine is ~14-60x faster than the graph. Collision itself is 0.6 us (flat), 4.6 us
+   (boxes), 0.12 ms (bumpy mesh) and 0.27 ms (surface.obj: the convex path runs for each of
+   ~550 triangles per step within the 0.5 m gap) of these. p99 is 2-3x the median (steps that
+   run all Newton iterations). The PCR mode never forms the Schur complement: A v is applied row
+   by row (each row touches at most two bodies), which took surface.obj from 1.07 to 0.66 ms;
+   the direct mode still builds and factors the dense matrix. What remains on surface.obj: about
+   14 Newton iterations per step, each 15 us of linear solve and 2 x 7 us of row assembly.
 2. **Newton does not converge on most steps, in either engine.** With the default 16 iterations,
    the median step runs all 16. With 60 iterations, double precision and an exact linear solve,
    Newton still stalls at ||R||^2 ~ 1e-5 through contact transitions (Helhest landing). The cause

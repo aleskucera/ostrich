@@ -78,6 +78,9 @@ StepInfo Engine::step(const State& in_ref, const Control& control, const std::ve
   // Iterate 0: start-of-step pose and velocity, zero constraint forces (spec §5.1).
   q_ = in.body_q;
   u_ = in.body_qd;
+  inv_inertia_prev_.resize(nb);  // constant through the step
+  for (int i = 0; i < nb; ++i)
+    inv_inertia_prev_[i] = detail::world_inertia(in.body_q[i].q, model_.bodies[i].inv_inertia);
   lambda_ = Eigen::VectorXd::Zero(n);
   friction_w_.assign(contacts.size(), Vec2::Zero());
 
@@ -207,7 +210,7 @@ void Engine::assemble(bool linear_system) {
     r.pose_prev = prev.body_q[body];
     r.vel = u_[body];
     r.inv_mass = b.inv_mass;
-    r.inv_inertia_body = b.inv_inertia;
+    r.inv_inertia_prev = inv_inertia_prev_[body];
     r.com = b.com;
     return r;
   };
@@ -268,40 +271,85 @@ void Engine::solve_linear() {
     if (rows_[r].active) active.push_back(r);
   const int m = static_cast<int>(active.size());
 
-  // Dense Jacobian of the active rows and M⁻¹ Ĵᵀ.
-  Eigen::MatrixXd J = Eigen::MatrixXd::Zero(m, 6 * nb), MinvJt = Eigen::MatrixXd::Zero(6 * nb, m);
+  // Per active row: the bodies' M⁻¹ Ĵᵀ columns, the diagonal compliance and the right-hand side.
+  std::vector<Spatial> minv_h(nb);
+  for (int i = 0; i < nb; ++i) minv_h[i] = minv(i, h_d_[i]);
+  std::vector<Spatial> minv_a(m, Spatial::Zero()), minv_b(m, Spatial::Zero());
   Eigen::VectorXd diag(m), b(m);
   for (int a = 0; a < m; ++a) {
     const Row& row = rows_[active[a]];
     double jmh = 0.0;
     if (row.body_a >= 0) {
-      J.block<1, 6>(a, 6 * row.body_a) += row.Ja.transpose();
-      MinvJt.block<6, 1>(6 * row.body_a, a) += minv(row.body_a, row.Ja);
-      jmh += row.Ja.dot(minv(row.body_a, h_d_[row.body_a]));
+      minv_a[a] = minv(row.body_a, row.Ja);
+      jmh += row.Ja.dot(minv_h[row.body_a]);
     }
     if (row.body_b >= 0) {
-      J.block<1, 6>(a, 6 * row.body_b) += row.Jb.transpose();
-      MinvJt.block<6, 1>(6 * row.body_b, a) += minv(row.body_b, row.Jb);
-      jmh += row.Jb.dot(minv(row.body_b, h_d_[row.body_b]));
+      minv_b[a] = minv(row.body_b, row.Jb);
+      jmh += row.Jb.dot(minv_h[row.body_b]);
     }
     diag[a] = row.C + config_.regularization;
     b[a] = (jmh - h_c_[active[a]]) / dt;
   }
-  Eigen::MatrixXd A = J * MinvJt;
-  A.diagonal() += diag;
 
-  const Eigen::VectorXd x = config_.linear_solver == LinearSolver::Direct
-                                ? detail::solve_direct(A, b)
-                                : detail::solve_pcr(A, b, config_.linear_max_iters, config_.linear_tol,
-                                                    config_.linear_atol);
+  Eigen::VectorXd x;
+  if (config_.linear_solver == LinearSolver::Direct) {
+    // Dense A = Ĵ M⁻¹ Ĵᵀ + diag for the factorization.
+    Eigen::MatrixXd J = Eigen::MatrixXd::Zero(m, 6 * nb), MinvJt = Eigen::MatrixXd::Zero(6 * nb, m);
+    for (int a = 0; a < m; ++a) {
+      const Row& row = rows_[active[a]];
+      if (row.body_a >= 0) {
+        J.block<1, 6>(a, 6 * row.body_a) += row.Ja.transpose();
+        MinvJt.block<6, 1>(6 * row.body_a, a) += minv_a[a];
+      }
+      if (row.body_b >= 0) {
+        J.block<1, 6>(a, 6 * row.body_b) += row.Jb.transpose();
+        MinvJt.block<6, 1>(6 * row.body_b, a) += minv_b[a];
+      }
+    }
+    Eigen::MatrixXd A = J * MinvJt;
+    A.diagonal() += diag;
+    x = detail::solve_direct(A, b);
+  } else {
+    // A v = diag v + Ĵ (M⁻¹ Ĵᵀ v), row by row: each row touches at most two bodies, so this costs
+    // O(rows) where the dense product costs O(rows²).
+    Eigen::VectorXd diagonal = diag;
+    for (int a = 0; a < m; ++a) {
+      const Row& row = rows_[active[a]];
+      if (row.body_a >= 0) diagonal[a] += row.Ja.dot(minv_a[a]);
+      if (row.body_b >= 0) diagonal[a] += row.Jb.dot(minv_b[a]);
+      if (row.body_a >= 0 && row.body_a == row.body_b) diagonal[a] += row.Ja.dot(minv_b[a]) + row.Jb.dot(minv_a[a]);
+    }
+    std::vector<Spatial> w(nb);
+    const auto apply = [&](const Eigen::VectorXd& v) -> Eigen::VectorXd {
+      std::fill(w.begin(), w.end(), Spatial::Zero());
+      for (int a = 0; a < m; ++a) {
+        const Row& row = rows_[active[a]];
+        if (row.body_a >= 0) w[row.body_a] += minv_a[a] * v[a];
+        if (row.body_b >= 0) w[row.body_b] += minv_b[a] * v[a];
+      }
+      Eigen::VectorXd out = diag.cwiseProduct(v);
+      for (int a = 0; a < m; ++a) {
+        const Row& row = rows_[active[a]];
+        if (row.body_a >= 0) out[a] += row.Ja.dot(w[row.body_a]);
+        if (row.body_b >= 0) out[a] += row.Jb.dot(w[row.body_b]);
+      }
+      return out;
+    };
+    x = detail::solve_pcr(diagonal, apply, b, config_.linear_max_iters, config_.linear_tol, config_.linear_atol);
+  }
 
   dlambda_ = Eigen::VectorXd::Zero(n);
   for (int a = 0; a < m; ++a) dlambda_[active[a]] = x[a];
 
   // Back-substitution Δu = M⁻¹(dt Ĵᵀ Δλ − h_d) (spec §4.6).
-  const Eigen::VectorXd Jt_x = J.transpose() * x;
+  std::vector<Spatial> Jt_x(nb, Spatial::Zero());
+  for (int a = 0; a < m; ++a) {
+    const Row& row = rows_[active[a]];
+    if (row.body_a >= 0) Jt_x[row.body_a] += row.Ja * x[a];
+    if (row.body_b >= 0) Jt_x[row.body_b] += row.Jb * x[a];
+  }
   du_.resize(nb);
-  for (int i = 0; i < nb; ++i) du_[i] = minv(i, dt * Jt_x.segment<6>(6 * i) - h_d_[i]);
+  for (int i = 0; i < nb; ++i) du_[i] = minv(i, dt * Jt_x[i] - h_d_[i]);
 }
 
 Eigen::VectorXd Engine::stack_residual() const {

@@ -91,7 +91,7 @@ BodyRef body(int index, const Transform& q, const Vec3& com) {
   b.index = index;
   b.pose = b.pose_prev = q;
   b.inv_mass = 1.0 / 3.0;
-  b.inv_inertia_body = Vec3(1 / 0.1, 1 / 0.2, 1 / 0.15).asDiagonal();
+  b.inv_inertia_prev = detail::world_inertia(q.q, Vec3(1 / 0.1, 1 / 0.2, 1 / 0.15).asDiagonal());
   b.com = com;
   return b;
 }

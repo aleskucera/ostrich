@@ -120,14 +120,17 @@ Model parse_model(const std::string& json_text) {
     m.meshes.push_back(std::move(mesh));
   }
   for (const auto& shape : m.shapes)
-    if ((shape.type == geo::kMesh) != (shape.mesh >= 0) || shape.mesh >= static_cast<int>(m.meshes.size()))
-      throw std::runtime_error("mesh shape without valid mesh data");
+    if ((shape.mesh >= 0 && shape.type != geo::kMesh) || shape.mesh >= static_cast<int>(m.meshes.size()))
+      throw std::runtime_error("invalid mesh index");
 
   const int ns = static_cast<int>(m.shapes.size());
   for (const auto& pr : j.at("contact_pairs")) {
     const std::array<int, 2> pair{pr.at(0).get<int>(), pr.at(1).get<int>()};
     if (pair[0] < 0 || pair[0] >= ns || pair[1] < 0 || pair[1] >= ns)
       throw std::runtime_error("contact pair shape index out of range");
+    for (int s : pair)  // visual-only meshes are exported without their triangles
+      if (m.shapes[s].type == geo::kMesh && m.shapes[s].mesh < 0)
+        throw std::runtime_error("mesh shape in a contact pair without mesh data");
     m.contact_pairs.push_back(pair);
   }
 

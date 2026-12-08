@@ -43,9 +43,9 @@ Transform integrate_pose(const Spatial& u, const Transform& pose_prev, const Vec
 double effective_mass(const BodyRef& b0, const BodyRef& b1, const Spatial& J0, const Spatial& J1) {
   double val = 0.0;
   if (b0.index >= 0)
-    val += J0.dot(spatial_momentum(b0.inv_mass, world_inertia(b0.pose_prev.q, b0.inv_inertia_body), J0));
+    val += J0.dot(spatial_momentum(b0.inv_mass, b0.inv_inertia_prev, J0));
   if (b1.index >= 0)
-    val += J1.dot(spatial_momentum(b1.inv_mass, world_inertia(b1.pose_prev.q, b1.inv_inertia_body), J1));
+    val += J1.dot(spatial_momentum(b1.inv_mass, b1.inv_inertia_prev, J1));
   return val;
 }
 

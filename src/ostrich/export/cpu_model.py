@@ -88,14 +88,22 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
     body = _row(om.shape_body, world)
     mu, mu_perp = _row(om.shape_material_mu, world), _row(om.shape_mu_perp, world)
     friction_axis = _row(om.shape_friction_axis_local, world)
-    # Triangle meshes, each stored once, with the per-shape data Newton's mesh contact reduction
-    # uses (local AABB and voxel grid, geometry/contact_reduction_global.py).
+    # Newton's filtered candidate pairs (collision groups, same-body and joint filters), restricted
+    # to this world's shapes and the global ones, in exported indices.
+    exported = {int(f): s for s, f in enumerate(flat)}
+    pairs = model.shape_contact_pairs.numpy() if model.shape_contact_pair_count else np.zeros((0, 2), int)
+    contact_pairs = [[exported[int(a)], exported[int(b)]] for a, b in pairs if a in exported and b in exported]
+    colliding = {int(f) for pair in contact_pairs for f in flat[pair]}
+
+    # Triangle meshes that can collide (not visual-only ones), each stored once, with the per-shape
+    # data Newton's mesh contact reduction uses (local AABB and voxel grid,
+    # geometry/contact_reduction_global.py).
     meshes, mesh_index = [], {}
     aabb_lo, aabb_hi = model.shape_collision_aabb_lower.numpy(), model.shape_collision_aabb_upper.numpy()
     voxels = model._shape_voxel_resolution.numpy()
 
     def mesh_fields(f):
-        if geo_type[f] != newton.GeoType.MESH:
+        if geo_type[f] != newton.GeoType.MESH or f not in colliding:
             return {}
         src = model.shape_source[f]
         if id(src) not in mesh_index:
@@ -119,12 +127,6 @@ def export_model(model: newton.Model, state: newton.State | None = None, world: 
         }
         for s, f in enumerate(flat)
     ]
-
-    # Newton's filtered candidate pairs (collision groups, same-body and joint filters), restricted
-    # to this world's shapes and the global ones, in exported indices.
-    exported = {int(f): s for s, f in enumerate(flat)}
-    pairs = model.shape_contact_pairs.numpy() if model.shape_contact_pair_count else np.zeros((0, 2), int)
-    contact_pairs = [[exported[int(a)], exported[int(b)]] for a, b in pairs if a in exported and b in exported]
 
     return json.dumps(
         {
