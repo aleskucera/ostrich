@@ -171,6 +171,12 @@ class OstrichEngineBase(SolverBase):
             device=self.device,
         )
 
+        self.stiffness_solver = None
+        if self.config.linear.formulation == "stiffness":
+            from ostrich.optim.stiffness_solver import StiffnessSolver
+
+            self.stiffness_solver = StiffnessSolver(self, self.config.linear.regularization)
+
         self.contact_reducer = build_reducer(
             self.config.contacts.reduction,
             self.ostrich_model,
@@ -451,23 +457,30 @@ class OstrichEngineBase(SolverBase):
             )
             if per_component:
                 prof.record_boundary(1, slot_idx)
-            self.preconditioner.update()
-            if per_component:
-                prof.record_boundary(2, slot_idx)
+            if self.stiffness_solver is not None:
+                if per_component:
+                    prof.record_boundary(2, slot_idx)
+                self.stiffness_solver.solve(log=self.logging_config.hdf5.enabled)
+            else:
+                self.preconditioner.update()
+                if per_component:
+                    prof.record_boundary(2, slot_idx)
 
-            # Linear Solve
-            self.data._dconstr_force.zero_()
-            self.cr_solver.solve(
-                A=self.A_op,
-                b=self.data.rhs,
-                x=self.data.dconstr_force.full,
-                preconditioner=self.preconditioner,
-                iters=self.config.linear.max_iters,
-                tol=self.config.linear.tol,
-                atol=self.config.linear.atol,
-                log=self.logging_config.hdf5.enabled,
-            )
-            compute_dbody_qd_from_dbody_lambda(self.ostrich_model, self.data, self.config, self.dims)
+                # Linear Solve
+                self.data._dconstr_force.zero_()
+                self.cr_solver.solve(
+                    A=self.A_op,
+                    b=self.data.rhs,
+                    x=self.data.dconstr_force.full,
+                    preconditioner=self.preconditioner,
+                    iters=self.config.linear.max_iters,
+                    tol=self.config.linear.tol,
+                    atol=self.config.linear.atol,
+                    log=self.logging_config.hdf5.enabled,
+                )
+                compute_dbody_qd_from_dbody_lambda(
+                    self.ostrich_model, self.data, self.config, self.dims
+                )
 
             if per_component:
                 prof.record_boundary(3, slot_idx)

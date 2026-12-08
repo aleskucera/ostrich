@@ -152,6 +152,12 @@ class LinearSolverConfig:
     atol: float = 1e-5
     preconditioner_type: str = "jacobi"  # "jacobi" | "per_body_pair"
     regularization: float = 1e-6
+    # Which unknowns each Newton step solves for (Macklin et al. 2019, §6.2):
+    #   "compliance" -- Δλ from (J M⁻¹ Jᵀ + C) Δλ = b, then Δu (default);
+    #   "stiffness"  -- Δu from (M + Jᵀ C⁻¹ J) Δu = b', then Δλ. Same Newton
+    #                   step when solved exactly; preconditioner_type is
+    #                   ignored (uses a 6x6 per-body block Jacobi).
+    formulation: str = "compliance"
 
     def __post_init__(self):
         if self.max_iters < 1:
@@ -168,6 +174,11 @@ class LinearSolverConfig:
             raise ValueError(
                 "linear.preconditioner_type must be 'jacobi' | 'per_body_pair', "
                 f"got {self.preconditioner_type!r}"
+            )
+        if self.formulation not in ("compliance", "stiffness"):
+            raise ValueError(
+                "linear.formulation must be 'compliance' | 'stiffness', "
+                f"got {self.formulation!r}"
             )
 
     @classmethod
