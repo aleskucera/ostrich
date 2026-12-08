@@ -197,6 +197,8 @@ class OstrichEngineBase(SolverBase):
             device=self.device,
         )
 
+        if self.config.nr.contact_gap == "linear" and self.config.linesearch.enabled:
+            raise ValueError("nr.contact_gap='linear' is not wired into the batched linesearch kernels")
         exact = self.config.nr.friction_linearization == "exact"
         model = self.config.nr.friction_model
         lag_free = exact or model != "w" or self.config.nr.residual_backtracking
@@ -650,12 +652,13 @@ class OstrichEngineBase(SolverBase):
         wp.launch(
             contact_exact_scale_kernel,
             dim=(self.dims.N_w, self.dims.contact_count),
-            inputs=[data.body_pose, data.body_pose_prev, data.constr_force.n, m.body_com,
+            inputs=[data.body_vel, data.body_pose, data.body_pose_prev, data.constr_force.n, m.body_com,
                     m.body_inv_mass, m.body_inv_inertia, m.shape_body, c.contact_count,
                     c.contact_shape0, c.contact_shape1, c.contact_point0, c.contact_point1,
                     c.contact_thickness0, c.contact_thickness1, c.contact_normal, data.dt,
                     self.config.compliance.contact_fb_smooth_eps_sq,
-                    self.config.relaxation.contact_mode],
+                    self.config.relaxation.contact_mode,
+                    int(self.config.nr.contact_gap == "linear")],
             outputs=[data.C_values.n, self._contact_sigma],
             device=self.device,
         )

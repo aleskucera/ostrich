@@ -139,6 +139,10 @@ class NewtonRaphsonConfig:
     #   "fbsoc"    -- Fischer-Burmeister second-order cone, also replaces the
     #                 normal FB row (needs contact_linearization="frozen").
     friction_model: str = "w"
+    # Contact gap in the residual: "nonlinear" = body-fixed contact points at
+    # the current pose (default); "linear" = s(q⁻) + dt J(q⁻) u, consistent
+    # with J at q⁻ (Stewart-Trinkle / Anitescu-Potra).
+    contact_gap: str = "nonlinear"
     friction_smoothing: float = 0.05
     # Backtrack each Newton step on the lag-free residual ||F|| (w at the
     # candidate iterate, w_relaxation forced to 1): alpha = 1, 1/2, ... until
@@ -165,6 +169,8 @@ class NewtonRaphsonConfig:
             raise ValueError(f"nr.friction_model must be w | w_smooth | ac | fbsoc, got {self.friction_model!r}")
         if self.friction_model == "fbsoc" and self.contact_linearization != "frozen":
             raise ValueError("nr.friction_model='fbsoc' replaces the normal row: use contact_linearization='frozen'")
+        if self.contact_gap not in ("nonlinear", "linear"):
+            raise ValueError(f"nr.contact_gap must be nonlinear | linear, got {self.contact_gap!r}")
         if self.backtracking_memory < 1:
             raise ValueError(f"nr.backtracking_memory must be >= 1, got {self.backtracking_memory}")
         if self.contact_linearization not in ("frozen", "exact"):
@@ -328,6 +334,8 @@ class RelaxationConfig:
     # contacts carrying lambda_n ~ 1e-4 against ~270 for a real wheel contact;
     # they clear 1e-6, pin the chassis, and the robot stops. Set this between
     # the two populations (~1e-2) and the gap dependence goes away.
+    # Negative (e.g. -1e30) disables the gate; nr.friction_model="fbsoc" does
+    # not need it (its cone gives λ_f = 0 at λ_n = 0 by itself).
     friction_load_gate: float = 1e-6
 
     _FRICTION_MODES = ("cone", "bilateral", "bilateral_patch")
@@ -338,11 +346,6 @@ class RelaxationConfig:
             raise ValueError(
                 f"relaxation.friction must be one of {self._FRICTION_MODES}, "
                 f"got {self.friction!r}"
-            )
-        if self.friction_load_gate < 0:
-            raise ValueError(
-                "relaxation.friction_load_gate must be >= 0, "
-                f"got {self.friction_load_gate}"
             )
         if self.contact not in self._CONTACT_MODES:
             raise ValueError(

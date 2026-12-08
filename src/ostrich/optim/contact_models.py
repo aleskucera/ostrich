@@ -232,6 +232,7 @@ def contact_model_kernel(
     fb_eps_sq: float,
     friction_mode: wp.int32,
     linear: wp.int32,
+    linear_gap: wp.int32,
     # Outputs
     G3: wp.array(dtype=wp.mat33, ndim=2),
     E3: wp.array(dtype=wp.mat33, ndim=2),
@@ -323,6 +324,10 @@ def contact_model_kernel(
         p0 = wp.transform_point(pose0, p0l) - th0 * n
         p1 = wp.transform_point(pose1, p1l) + th1 * n
         sd = wp.dot(n, p0 - p1)
+        if linear_gap != 0:
+            p0p = wp.transform_point(pose0_prev, p0l) - th0 * n
+            p1p = wp.transform_point(pose1_prev, p1l) + th1 * n
+            sd = wp.dot(n, p0p - p1p) + dt * (wp.dot(Jn0, vel0) + wp.dot(Jn1, vel1))
         # Undo the engine's φ_c scaling of the normal force: F_d gets -dt J_n λ_n.
         A = CONTACT_FB_ALPHA * sd
         B = dt * dt * kn * fn
@@ -572,7 +577,8 @@ class ContactModelSolver:
                     data.constr_force.n, data.constr_force.f, data.J_values.f, data.constr_active_mask.f,
                     data.C_values.n, data.C_values.f, sigma, data.dt, self.model,
                     cfg.nr.friction_smoothing, cfg.compliance.friction,
-                    cfg.compliance.contact_fb_smooth_eps_sq, cfg.relaxation.friction_mode, int(linear)],
+                    cfg.compliance.contact_fb_smooth_eps_sq, cfg.relaxation.friction_mode, int(linear),
+                    int(cfg.nr.contact_gap == "linear")],
             outputs=[self.G3, self.E3, data.res.c.n, data.res.c.f, data.res.d_spatial, data.J_values.n],
             device=e.device,
         )

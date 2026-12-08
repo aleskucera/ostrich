@@ -27,6 +27,7 @@ from .utils import compute_effective_mass
 
 @wp.kernel
 def contact_exact_scale_kernel(
+    body_vel: wp.array(dtype=wp.spatial_vector, ndim=2),
     body_pose: wp.array(dtype=wp.transform, ndim=2),
     body_pose_prev: wp.array(dtype=wp.transform, ndim=2),
     force_n: wp.array(dtype=wp.float32, ndim=2),
@@ -45,6 +46,7 @@ def contact_exact_scale_kernel(
     dt: float,
     fb_eps_sq: float,
     contact_mode: wp.int32,
+    linear_gap: wp.int32,
     # In/out
     C_n: wp.array(dtype=wp.float32, ndim=2),
     sigma: wp.array(dtype=wp.float32, ndim=2),
@@ -93,6 +95,16 @@ def contact_exact_scale_kernel(
     p0 = wp.transform_point(pose0, p0l) - th0 * n
     p1 = wp.transform_point(pose1, p1l) + th1 * n
     s = wp.dot(n, p0 - p1)
+    if linear_gap != 0:
+        v0 = wp.spatial_vector()
+        v1 = wp.spatial_vector()
+        if body0 >= 0:
+            v0 = body_vel[w, body0]
+        if body1 >= 0:
+            v1 = body_vel[w, body1]
+        p0p = wp.transform_point(pose0_prev, p0l) - th0 * n
+        p1p = wp.transform_point(pose1_prev, p1l) + th1 * n
+        s = wp.dot(n, p0p - p1p) + dt * (wp.dot(J0, v0) + wp.dot(J1, v1))
     eff = compute_effective_mass(pose0_prev, pose1_prev, J0, J1, m_inv0, I_inv0, m_inv1, I_inv1, body0, body1)
     beta = dt * dt * eff
 

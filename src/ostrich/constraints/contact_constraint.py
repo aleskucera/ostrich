@@ -69,9 +69,16 @@ def compute_contact_core(
     compliance: float,
     fb_eps_sq: float,
     contact_mode: wp.int32,
+    vel0: wp.spatial_vector,
+    vel1: wp.spatial_vector,
+    linear_gap: wp.int32,
 ):
     """
     Computes all Jacobians and contact residuals dynamically.
+
+    linear_gap != 0: the gap is linearised at the previous pose,
+    s = s(q⁻) + dt (J0·vel0 + J1·vel1), consistent with J (also at q⁻);
+    otherwise s is evaluated at the current pose (body-fixed contact points).
     Array-agnostic, supporting both standard and batched execution.
     """
     # Jacobian calculation is based on PREVIOUS poses
@@ -101,6 +108,8 @@ def compute_contact_core(
 
     # --- 1. Compute Signed Distance ---
     signed_dist = wp.dot(n, p0_adj - p1_adj)
+    if linear_gap != 0:
+        signed_dist = wp.dot(n, p0_adj_prev - p1_adj_prev) + dt * (wp.dot(J0, vel0) + wp.dot(J1, vel1))
 
     # --- 2. Compute Effective Mass ---
     effective_mass = compute_effective_mass(
@@ -171,6 +180,7 @@ def contact_residual_kernel(
     compliance: wp.float32,
     fb_eps_sq: wp.float32,
     contact_mode: wp.int32,
+    linear_gap: wp.int32,
     # Outputs
     res_d: wp.array(dtype=wp.spatial_vector, ndim=2),
     res_n: wp.array(dtype=wp.float32, ndim=2),
@@ -192,6 +202,8 @@ def contact_residual_kernel(
     n = contact_normal[world_idx, contact_idx]
     f_n = constr_force[world_idx, contact_idx]
 
+    vel0 = wp.spatial_vector()
+    vel1 = wp.spatial_vector()
     pose0, m_inv0, I_inv0, com0 = wp.transform_identity(), 0.0, wp.mat33(0.0), wp.vec3()
     pose0_prev = wp.transform_identity()
     if body0 >= 0:
@@ -200,6 +212,7 @@ def contact_residual_kernel(
         I_inv0 = body_I_inv[world_idx, body0]
         com0 = body_com[world_idx, body0]
         pose0_prev = body_pose_prev[world_idx, body0]
+        vel0 = body_vel[world_idx, body0]
 
     pose1, m_inv1, I_inv1, com1 = wp.transform_identity(), 0.0, wp.mat33(0.0), wp.vec3()
     pose1_prev = wp.transform_identity()
@@ -209,6 +222,7 @@ def contact_residual_kernel(
         I_inv1 = body_I_inv[world_idx, body1]
         com1 = body_com[world_idx, body1]
         pose1_prev = body_pose_prev[world_idx, body1]
+        vel1 = body_vel[world_idx, body1]
 
     p0 = contact_point0[world_idx, contact_idx]
     p1 = contact_point1[world_idx, contact_idx]
@@ -238,6 +252,9 @@ def contact_residual_kernel(
         compliance,
         fb_eps_sq,
         contact_mode,
+        vel0,
+        vel1,
+        linear_gap,
     )
 
     if body0 >= 0:
@@ -276,6 +293,7 @@ def contact_constraint_kernel(
     compliance: wp.float32,
     fb_eps_sq: wp.float32,
     contact_mode: wp.int32,
+    linear_gap: wp.int32,
     # Outputs
     constr_active_mask: wp.array(dtype=wp.float32, ndim=2),
     constr_body_idx: wp.array(dtype=wp.int32, ndim=3),
@@ -311,6 +329,8 @@ def contact_constraint_kernel(
     n = contact_normal[world_idx, contact_idx]
     f_n = constr_force[world_idx, contact_idx]
 
+    vel0 = wp.spatial_vector()
+    vel1 = wp.spatial_vector()
     pose0, m_inv0, I_inv0, com0 = wp.transform_identity(), 0.0, wp.mat33(0.0), wp.vec3()
     pose0_prev = wp.transform_identity()
     if body0 >= 0:
@@ -319,6 +339,7 @@ def contact_constraint_kernel(
         I_inv0 = body_I_inv[world_idx, body0]
         com0 = body_com[world_idx, body0]
         pose0_prev = body_pose_prev[world_idx, body0]
+        vel0 = body_vel[world_idx, body0]
 
     pose1, m_inv1, I_inv1, com1 = wp.transform_identity(), 0.0, wp.mat33(0.0), wp.vec3()
     pose1_prev = wp.transform_identity()
@@ -328,6 +349,7 @@ def contact_constraint_kernel(
         I_inv1 = body_I_inv[world_idx, body1]
         com1 = body_com[world_idx, body1]
         pose1_prev = body_pose_prev[world_idx, body1]
+        vel1 = body_vel[world_idx, body1]
 
     p0 = contact_point0[world_idx, contact_idx]
     p1 = contact_point1[world_idx, contact_idx]
@@ -357,6 +379,9 @@ def contact_constraint_kernel(
         compliance,
         fb_eps_sq,
         contact_mode,
+        vel0,
+        vel1,
+        linear_gap,
     )
 
     constr_active_mask[world_idx, contact_idx] = 1.0
@@ -474,6 +499,9 @@ def batch_contact_residual_kernel(
         compliance,
         fb_eps_sq,
         contact_mode,
+        wp.spatial_vector(),
+        wp.spatial_vector(),
+        0,
     )
 
     if body0 >= 0:
@@ -591,6 +619,9 @@ def fused_batch_contact_residual_kernel(
             compliance,
             fb_eps_sq,
             contact_mode,
+            wp.spatial_vector(),
+            wp.spatial_vector(),
+            0,
         )
 
         if body0 >= 0:

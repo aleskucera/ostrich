@@ -274,6 +274,7 @@ def compute_linear_system(
             contact_compliance,
             config.compliance.contact_fb_smooth_eps_sq,
             config.relaxation.contact_mode,
+            int(config.nr.contact_gap == "linear"),
         ],
         outputs=[
             data.constr_active_mask.n,

@@ -124,6 +124,7 @@ def compute_residual(
             config.compliance.contact,
             config.compliance.contact_fb_smooth_eps_sq,
             config.relaxation.contact_mode,
+            int(config.nr.contact_gap == "linear"),
         ],
         outputs=[
             data.res.d_spatial,
