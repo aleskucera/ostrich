@@ -9,8 +9,7 @@ from ostrich.core.logging_config import LoggingConfig
 base = M.base_config()
 model, tracks = M.build_model()
 fb = lambda gm, atol, it: M.variant(base, nr=dict(friction_model="fbsoc", contact_gap="linear", atol=atol, max_iters=it),
-    linear=dict(solver="gmres", max_iters=gm, tol=1e-6, atol=1e-9), compliance=dict(contact=0.0),
-    relaxation=dict(friction_load_gate=-1e30))
+    linear=dict(solver="gmres", max_iters=gm, tol=1e-6, atol=1e-9), compliance=dict(contact=0.0))
 configs = {"default (prod, 16 it)": base,
            "fbsoc gm26 atol1e-4 16it": fb(26, 1e-4, 16),
            "fbsoc gm60 atol1e-4 16it": fb(60, 1e-4, 16),

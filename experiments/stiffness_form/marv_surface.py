@@ -37,7 +37,7 @@ HERE = pathlib.Path(__file__).parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT))
-from exact_friction import true_residual  # noqa: E402
+from residual_check import true_residual  # noqa: E402
 from examples.marv_tracked.common import create_marv_tracked_model  # noqa: E402
 from examples.marv_tracked.control import integrate_track_kernel  # noqa: E402
 from examples.marv_tracked.control import update_track_joints_kernel  # noqa: E402
@@ -142,13 +142,13 @@ def main():
         "Default (lagged friction weight, PCR)": variant(base, nr=full),
         "C: fbsoc, GMRES 26 (Helhest setting)": variant(
             base, nr=dict(friction_model="fbsoc", contact_gap="linear", **full), linear=dict(solver="gmres"),
-            compliance=dict(contact=0.0), relaxation=dict(friction_load_gate=-1e30)),
+            compliance=dict(contact=0.0)),
         # ~1700 unknowns: 26 GMRES iterations leave the Newton step inexact (linear
         # outer convergence); 60 at tol 1e-6 restores the fast rate.
         "C: fbsoc, GMRES 60": variant(
             base, nr=dict(friction_model="fbsoc", contact_gap="linear", **full),
             linear=dict(solver="gmres", max_iters=60, tol=1e-6, atol=1e-9),
-            compliance=dict(contact=0.0), relaxation=dict(friction_load_gate=-1e30)),
+            compliance=dict(contact=0.0)),
     }
     model, tracks = build_model()
     print(f"bodies {model.body_count}, joints {model.joint_count}, dt {DT}, {STEPS} steps, {ITERS} NR iters each")

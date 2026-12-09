@@ -1,26 +1,34 @@
 """MARV with moving-shape tracks: the 12 capsules of each track are collision
 shapes of the flipper body (not bodies on FIXED joints). Each step their
 shape transforms are moved along the track path and their velocity relative
-to the flipper goes to the C contact rows (optim/contact_models.py:
-shape_vel_lin/ang/org), so the capsules still push through friction and,
+to the flipper goes to the fbsoc contact rows (optim/fbsoc.py ShapeMotion:
+lin/ang/org), so the capsules still push through friction and,
 as stoppers, through normal force.
 
 Driven belts (driven=True): each track's speed s is the x velocity of a slider
 body (prismatic joint to the world, no shapes). Its joint drive is the motor
-(TARGET_VELOCITY, force capped at the joint's effort limit) and the C contact
-rows put the slider into the contact (contact_models.py: belt_body/belt_dir),
+(TARGET_VELOCITY, force capped at the joint's effort limit) and the fbsoc contact
+rows put the slider into the contact (fbsoc.py ShapeMotion: belt_body/belt_dir),
 so s is solved together with the robot and the ground pushes back on the belt.
 
-build_scene() -> (model, info); box scene as marv_conveyor.add_box_scene.
+build_scene() -> (model, info): MARV in the examples/marv_tracked/control.py box
+scene (stairs, ramp, boulders, 30 cm box).
 """
+import pathlib
+import random
+import sys
+
 import newton
 import numpy as np
 import warp as wp
 
-import marv_conveyor as V
-from marv_conveyor import C  # examples/marv_tracked/common.py
-from ostrich import JointMode
-from ostrich.core.model_builder import OstrichModelBuilder
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "examples/marv_tracked"))
+import common as C  # noqa: E402  (examples/marv_tracked/common.py)
+from ostrich import JointMode  # noqa: E402
+from ostrich.core.model_builder import OstrichModelBuilder  # noqa: E402
+
+TRACK_MU = 1.5  # track elements, as examples/marv_tracked/common.py
 
 CODES = ("FL", "FR", "RL", "RR")
 
@@ -106,7 +114,7 @@ def add_moving_track_marv(b, xform, driven=False):
     joints = [b.add_joint_free(parent=-1, child=chassis, label="base_joint")]
     h = C.Track2D(C.MarvConfig.TRACK_R_REAR, C.MarvConfig.TRACK_R_FRONT, C.MarvConfig.TRACK_DIST)
     n_el = C.MarvConfig.TRACK_NUM_ELEMENTS
-    cap = newton.ModelBuilder.ShapeConfig(density=100.0, mu=V.TRACK_MU, collision_group=-1)
+    cap = newton.ModelBuilder.ShapeConfig(density=100.0, mu=TRACK_MU, collision_group=-1)
     shapes, tracks, offs, flipper_joints = [], [], [], {}
     for t_idx, code in enumerate(CODES):
         off = C.MarvConfig.FLIPPER_OFFSETS[code]
@@ -147,10 +155,10 @@ def add_moving_track_marv(b, xform, driven=False):
 class MovingTracks:
     def __init__(self, model, info, engine, spin=0.0):
         dev = model.device
-        cms = engine.contact_model
-        if cms is None:
-            raise ValueError("moving-shape tracks need nr.friction_model != 'w' (the contact-model path)")
-        self.model, self.cms, self.h = model, cms, info["helper"]
+        fbsoc = engine.fbsoc
+        if fbsoc is None:
+            raise ValueError("moving-shape tracks need nr.friction_model='fbsoc'")
+        self.model, self.fbsoc, self.h = model, fbsoc, info["helper"]
         self.shape = wp.array(info["shapes"], dtype=int, device=dev)
         self.track = wp.array(info["tracks"], dtype=int, device=dev)
         self.u_off = wp.array(info["offs"], dtype=wp.float32, device=dev)
@@ -161,9 +169,9 @@ class MovingTracks:
         self.belts = info.get("belts", [])
         if self.belts:  # driven: the slider bodies carry the belt speed
             self.belt = wp.array(self.belts, dtype=int, device=dev)
-            bb = cms.belt_body.numpy()
+            bb = fbsoc.motion.belt_body.numpy()
             bb[:, info["shapes"]] = np.array(self.belts)[info["tracks"]]
-            wp.copy(cms.belt_body, wp.array(bb, dtype=wp.int32, device=dev))
+            wp.copy(fbsoc.motion.belt_body, wp.array(bb, dtype=wp.int32, device=dev))
             self.spin = 0.0  # material velocity s t exactly (the solve's column)
         self.place(0.0)
 
@@ -179,8 +187,8 @@ class MovingTracks:
                           float(h.r1), float(h.r2), wp.vec2(*h.p1_top), wp.vec2(*h.p2_top), wp.vec2(*h.p1_bot),
                           wp.vec2(*h.p2_bot), wp.vec2(*h.c1), wp.vec2(*h.c2), float(h.L1), float(h.L2), float(h.L3),
                           float(h.total_len), float(h.ang_f_start), float(h.ang_r_start)],
-                  outputs=[self.model.shape_transform, self.cms.shape_vel_lin, self.cms.shape_vel_ang,
-                           self.cms.shape_vel_org, self.cms.belt_dir], device=self.model.device)
+                  outputs=[self.model.shape_transform, self.fbsoc.motion.lin, self.fbsoc.motion.ang,
+                           self.fbsoc.motion.org, self.fbsoc.motion.belt_dir], device=self.model.device)
 
     def sync_speed(self, state):
         """Driven: speed <- the sliders' solved velocity (no-op when kinematic)."""
@@ -210,5 +218,24 @@ def build_scene(driven=False):
     b = OstrichModelBuilder()
     b.rigid_gap = 0.2
     info = add_moving_track_marv(b, wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), driven=driven)
-    V.add_box_scene(b)
+    add_box_scene(b)
     return b.finalize_replicated(num_worlds=1, gravity=-9.81), info
+
+
+def add_box_scene(b, mu_ground=0.5):
+    g = newton.ModelBuilder.ShapeConfig(ke=1.0e4, kd=1.0e3, kf=1.0e3, mu=mu_ground)
+    b.add_ground_plane(cfg=g)
+    for i in range(6):  # stairs
+        h = (i + 1) * 0.08
+        b.add_shape_box(-1, wp.transform(wp.vec3(5.0 + i * 0.6, -4.0, h / 2), wp.quat_identity()),
+                        hx=0.3, hy=2.0, hz=h / 2, cfg=g)
+    ang = float(np.arctan2(1.0, 5.0))  # ramp
+    b.add_shape_box(-1, wp.transform(wp.vec3(7.0, 4.0, 0.45), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -ang)),
+                    hx=2.5, hy=2.0, hz=0.05, cfg=g)
+    random.seed(42)  # boulders
+    for _ in range(30):
+        rx, ry = random.uniform(3.0, 12.0), random.uniform(-2.0, 2.0)
+        b.add_shape_box(-1, wp.transform(wp.vec3(rx, ry, 0.05),
+                                         wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), random.uniform(0, 3.14))),
+                        hx=random.uniform(0.15, 0.5), hy=random.uniform(0.15, 0.5), hz=random.uniform(0.05, 0.15), cfg=g)
+    b.add_shape_box(-1, wp.transform(wp.vec3(3.0, 0.0, 0.10), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.20, cfg=g)

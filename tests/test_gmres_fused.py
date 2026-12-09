@@ -1,4 +1,4 @@
-"""linear.solver="gmres_fused" (one-launch GMRES for nr.friction_model != "w")
+"""linear.solver="gmres_fused" (one-launch GMRES for nr.friction_model="fbsoc")
 gives the same simulation as linear.solver="gmres": a stack of two boxes,
 kicked into sliding, under the fbsoc friction model."""
 import dataclasses

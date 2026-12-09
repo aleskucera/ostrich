@@ -118,66 +118,29 @@ class NewtonRaphsonConfig:
     # batched linesearch-candidate kernels ignore it (known gap; they always
     # run unrelaxed).
     w_relaxation: float = 0.5
-    # Newton linearisation of the friction rows:
-    #   "frozen" -- w held constant within an iteration, lagged one iteration
-    #               (symmetric matrix; default);
-    #   "exact"  -- w at the current iterate plus dw/dv_t, dw/dlambda_f,
-    #               dw/dlambda_n (isotropic cone without Stribeck; other
-    #               contacts stay frozen). Non-symmetric: needs
-    #               linear.solver="gmres"; w_relaxation is ignored (1.0).
-    friction_linearization: str = "frozen"
-    # Newton linearisation of the normal-contact rows:
-    #   "frozen" -- drops lambda_n * d(phi_c)/d(lambda_n) from the force
-    #               derivative (default);
-    #   "exact"  -- restores it by rescaling C_n (stays symmetric; any solver).
-    contact_linearization: str = "frozen"
-    # Friction model, exact Newton rows, solved with linear.solver="gmres"
-    # (see optim/contact_models.py):
-    #   "w"        -- the default w model (linearised per friction_linearization);
-    #   "w_smooth" -- w model with a smoothed cone clip (width friction_smoothing);
-    #   "ac"       -- Alart-Curnier projection form;
-    #   "fbsoc"    -- Fischer-Burmeister second-order cone, also replaces the
-    #                 normal FB row (needs contact_linearization="frozen").
+    # Friction model:
+    #   "w"     -- the default: Fischer-Burmeister on the slip and cone-room
+    #              magnitudes, turned into a weight w that Newton holds fixed
+    #              within an iteration (symmetric matrix, PCR);
+    #   "fbsoc" -- Fischer-Burmeister on the second-order cone, normal and
+    #              friction rows of a contact as one 3-vector equation with its
+    #              exact derivative (optim/fbsoc.py). Non-symmetric:
+    #              needs linear.solver="gmres" | "gmres_fused". Isotropic
+    #              Coulomb friction only; no gradients (step_backward).
     friction_model: str = "w"
     # Contact gap in the residual: "nonlinear" = body-fixed contact points at
     # the current pose (default); "linear" = s(q⁻) + dt J(q⁻) u, consistent
-    # with J at q⁻ (Stewart-Trinkle / Anitescu-Potra).
+    # with J at q⁻ (Stewart-Trinkle / Anitescu-Potra). Forward only: not in the
+    # batched linesearch kernels nor in step_backward.
     contact_gap: str = "nonlinear"
-    friction_smoothing: float = 0.05
-    # Backtrack each Newton step on the lag-free residual ||F|| (w at the
-    # candidate iterate, w_relaxation forced to 1): alpha = 1, 1/2, ... until
-    # ||F|| decreases. Eager only (host sync per trial); overrides linesearch.
-    residual_backtracking: bool = False
-    # Non-monotone backtracking (Grippo-Lampariello-Lucidi): accept alpha when
-    # ||F|| is below the max over the last `backtracking_memory` accepted
-    # iterates of this timestep (including the start). 1 = monotone.
-    backtracking_memory: int = 1
-    # Watchdog line search (needs residual_backtracking): full steps until W
-    # of them in a row fail to beat the best ||F|| of this timestep, then back
-    # to the best iterate and one monotone backtracking step. 0 = off.
-    watchdog_steps: int = 0
 
     def __post_init__(self):
         if self.max_iters < 1:
             raise ValueError(f"nr.max_iters must be >= 1, got {self.max_iters}")
-        if self.friction_linearization not in ("frozen", "exact"):
-            raise ValueError(
-                "nr.friction_linearization must be 'frozen' | 'exact', "
-                f"got {self.friction_linearization!r}"
-            )
-        if self.friction_model not in ("w", "w_smooth", "ac", "fbsoc"):
-            raise ValueError(f"nr.friction_model must be w | w_smooth | ac | fbsoc, got {self.friction_model!r}")
-        if self.friction_model == "fbsoc" and self.contact_linearization != "frozen":
-            raise ValueError("nr.friction_model='fbsoc' replaces the normal row: use contact_linearization='frozen'")
+        if self.friction_model not in ("w", "fbsoc"):
+            raise ValueError(f"nr.friction_model must be 'w' | 'fbsoc', got {self.friction_model!r}")
         if self.contact_gap not in ("nonlinear", "linear"):
-            raise ValueError(f"nr.contact_gap must be nonlinear | linear, got {self.contact_gap!r}")
-        if self.backtracking_memory < 1:
-            raise ValueError(f"nr.backtracking_memory must be >= 1, got {self.backtracking_memory}")
-        if self.contact_linearization not in ("frozen", "exact"):
-            raise ValueError(
-                "nr.contact_linearization must be 'frozen' | 'exact', "
-                f"got {self.contact_linearization!r}"
-            )
+            raise ValueError(f"nr.contact_gap must be 'nonlinear' | 'linear', got {self.contact_gap!r}")
         if not (0.0 < self.w_relaxation <= 1.0):
             raise ValueError(
                 f"nr.w_relaxation must be in (0, 1], got {self.w_relaxation}"
@@ -208,20 +171,14 @@ class LinearSolverConfig:
     atol: float = 1e-5
     preconditioner_type: str = "jacobi"  # "jacobi" | "per_body_pair"
     regularization: float = 1e-6
-    # Which unknowns each Newton step solves for (Macklin et al. 2019, §6.2):
-    #   "compliance" -- Δλ from (J M⁻¹ Jᵀ + C) Δλ = b, then Δu (default);
-    #   "stiffness"  -- Δu from (M + Jᵀ C⁻¹ J) Δu = b', then Δλ. Same Newton
-    #                   step when solved exactly; preconditioner_type is
-    #                   ignored (uses a 6x6 per-body block Jacobi).
-    formulation: str = "compliance"
-    # "pcr" (symmetric, default) | "pcr_fused" (same PCR, one kernel launch
-    # per solve, one thread block per world; CUDA, Jacobi preconditioner,
-    # compliance formulation) | "gmres" (Warp GMRES, any matrix; compliance
-    # formulation and num_worlds == 1 only) | "gmres_fused" (the
-    # nr.friction_model GMRES in one launch per solve, one thread block per
-    # world; CUDA; wins on small systems, loses on large single-world ones,
-    # where Gram-Schmidt on one SM dominates). gmres or gmres_fused is
-    # required by nr.friction_linearization="exact" and nr.friction_model != "w".
+    # Linear solver of each Newton step:
+    #   "pcr"         -- preconditioned conjugate residual (symmetric; default);
+    #   "pcr_fused"   -- the same PCR in one kernel launch per solve, one thread
+    #                    block per world (CUDA, preconditioner_type="jacobi");
+    #   "gmres"       -- GMRES for nr.friction_model="fbsoc" (num_worlds == 1);
+    #   "gmres_fused" -- the same GMRES in one launch per solve (CUDA). Faster on
+    #                    small systems, slower on large ones, where Gram-Schmidt
+    #                    on one SM dominates.
     solver: str = "pcr"
 
     def __post_init__(self):
@@ -244,18 +201,8 @@ class LinearSolverConfig:
             raise ValueError(
                 f"linear.solver must be 'pcr' | 'pcr_fused' | 'gmres' | 'gmres_fused', got {self.solver!r}"
             )
-        if self.solver == "pcr_fused" and (
-            self.preconditioner_type != "jacobi" or self.formulation != "compliance"
-        ):
-            raise ValueError("linear.solver='pcr_fused' supports preconditioner_type='jacobi', "
-                             "formulation='compliance' only")
-        if self.solver in ("gmres", "gmres_fused") and self.formulation != "compliance":
-            raise ValueError(f"linear.solver={self.solver!r} supports formulation='compliance' only")
-        if self.formulation not in ("compliance", "stiffness"):
-            raise ValueError(
-                "linear.formulation must be 'compliance' | 'stiffness', "
-                f"got {self.formulation!r}"
-            )
+        if self.solver == "pcr_fused" and self.preconditioner_type != "jacobi":
+            raise ValueError("linear.solver='pcr_fused' supports preconditioner_type='jacobi' only")
 
     @classmethod
     def coerce(cls, obj):
@@ -281,9 +228,18 @@ class ComplianceConfig:
     # place seeded warm-starts land — at the cost of slightly soft
     # complementarity (λ·g ≈ fb_smooth_eps_sq at convergence).
     contact_fb_smooth_eps_sq: float = 1e-8
+    # nr.friction_model="fbsoc" only. Unlike `contact` and `friction` (Newton
+    # dampers of the default model), these are part of fbsoc's residual: the
+    # contact's elastic give per unit force (m/N), normal (gap s + c λ_n) and
+    # tangential (slip c λ_f per step). Small values (MARV: 1e-5 and 1e-6)
+    # make the forces unique where rigid contact leaves them undetermined --
+    # several coplanar contacts on one body, sticking contacts squeezing a
+    # rigid body sideways -- and cut Newton iterations.
+    fbsoc_normal: float = 0.0
+    fbsoc_tangential: float = 0.0
 
     def __post_init__(self):
-        for name in ("joint", "contact", "friction"):
+        for name in ("joint", "contact", "friction", "fbsoc_normal", "fbsoc_tangential"):
             v = getattr(self, name)
             if v < 0:
                 raise ValueError(f"compliance.{name} must be >= 0, got {v}")
@@ -346,8 +302,7 @@ class RelaxationConfig:
     # contacts carrying lambda_n ~ 1e-4 against ~270 for a real wheel contact;
     # they clear 1e-6, pin the chassis, and the robot stops. Set this between
     # the two populations (~1e-2) and the gap dependence goes away.
-    # Negative (e.g. -1e30) disables the gate; nr.friction_model="fbsoc" does
-    # not need it (its cone gives λ_f = 0 at λ_n = 0 by itself).
+    # Negative turns the gate off; nr.friction_model="fbsoc" does so itself.
     friction_load_gate: float = 1e-6
 
     _FRICTION_MODES = ("cone", "bilateral", "bilateral_patch")

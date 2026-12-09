@@ -124,13 +124,12 @@ def iters_graph(model, cfg):
 def main():
     base = H.base_config()
     nd = dict(contact=0.0)
-    ng = dict(friction_load_gate=-1e30)
     fb = dict(friction_model="fbsoc", contact_gap="linear")
     configs = {}
     for atol in (1e-5, 1e-4, 1e-3):  # 1e-5 is the production default
         configs[f"default atol {atol:.0e}"] = H.variant(base, nr=dict(atol=atol))
         configs[f"fbsoc atol {atol:.0e}"] = H.variant(base, nr=dict(atol=atol, **fb), linear=dict(solver="gmres"),
-                                                     compliance=nd, relaxation=ng)
+                                                     compliance=nd)
     model = H.build_model()
     # Warm-up replays advance the first config's state; give it a spare engine.
     captured = {"warm-up": capture(model, next(iter(configs.values())))}

@@ -24,15 +24,13 @@ from omegaconf import OmegaConf
 from ostrich import InteractiveSimulator
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import marv_conveyor as V  # noqa: E402
 import marv_moving as MV  # noqa: E402
 
-CONFIG_PATH = V.ROOT / "examples/conf"
+CONFIG_PATH = MV.ROOT / "examples/conf"
 C_ENGINE = {
     "nr": {"friction_model": "fbsoc", "contact_gap": "linear", "atol": 1e-4},
     "linear": {"solver": "gmres_fused", "max_iters": 60, "tol": 1e-6, "atol": 1e-9},
-    "compliance": {"contact": 1e-5},
-    "relaxation": {"friction_load_gate": -1e30},
+    "compliance": {"fbsoc_normal": 1e-5, "fbsoc_tangential": 1e-6},
 }
 
 
@@ -45,7 +43,6 @@ class MarvMovingSimulator(InteractiveSimulator):
         self.driven = DRIVEN
         super().__init__(sim_config, render_config, engine_config, logging_config)
         self.flipper_joints = self.info["flipper_joints"]
-        self.solver.contact_model.cf_fbsoc = 1e-6
         self.tracks = MV.MovingTracks(self.model, self.info, self.solver, spin=1.0)
         starts = self.model.joint_qd_start.numpy()
         starts = starts[0] if starts.ndim == 2 else starts
@@ -89,7 +86,7 @@ class MarvMovingSimulator(InteractiveSimulator):
         self.builder.rigid_gap = 0.2
         self.info = MV.add_moving_track_marv(self.builder, wp.transform((0.0, 0.0, 0.5), wp.quat_identity()),
                                              driven=self.driven)
-        V.add_box_scene(self.builder)
+        MV.add_box_scene(self.builder)
         return self.builder.finalize_replicated(num_worlds=self.simulation_config.num_worlds, gravity=-9.81)
 
 

@@ -46,6 +46,90 @@ def resolve_body_indices(
 
 
 @wp.func
+def contact_jacobians_and_gap(
+    body0: int,
+    body1: int,
+    n: wp.vec3,
+    p0_local: wp.vec3,
+    p1_local: wp.vec3,
+    thickness0: float,
+    thickness1: float,
+    pose0: wp.transform,
+    com0: wp.vec3,
+    pose1: wp.transform,
+    com1: wp.vec3,
+    pose0_prev: wp.transform,
+    pose1_prev: wp.transform,
+    dt: float,
+    vel0: wp.spatial_vector,
+    vel1: wp.spatial_vector,
+    linear_gap: wp.int32,
+):
+    """Normal-row Jacobians (at the previous poses) and the signed distance.
+
+    linear_gap != 0: the gap is linearised at the previous pose,
+    s = s(q⁻) + dt (J0·vel0 + J1·vel1), consistent with J (also at q⁻);
+    otherwise s is evaluated at the current pose (body-fixed contact points).
+    """
+    # Jacobian calculation is based on PREVIOUS poses
+    p0_world_prev = wp.transform_point(pose0_prev, p0_local)
+    p0_adj_prev = p0_world_prev - (thickness0 * n)
+    p1_world_prev = wp.transform_point(pose1_prev, p1_local)
+    p1_adj_prev = p1_world_prev + (thickness1 * n)
+
+    # Penetration depth is based on CURRENT poses
+    p0_world = wp.transform_point(pose0, p0_local)
+    p0_adj = p0_world - (thickness0 * n)
+    p1_world = wp.transform_point(pose1, p1_local)
+    p1_adj = p1_world + (thickness1 * n)
+
+    # Compute Jacobians ONLY for dynamic bodies
+    J0 = wp.spatial_vector()
+    if body0 >= 0:
+        com0_world_prev = wp.transform_point(pose0_prev, com0)
+        lever0 = p0_adj_prev - com0_world_prev
+        J0 = wp.spatial_vector(n, wp.cross(lever0, n))
+
+    J1 = wp.spatial_vector()
+    if body1 >= 0:
+        com1_world_prev = wp.transform_point(pose1_prev, com1)
+        lever1 = p1_adj_prev - com1_world_prev
+        J1 = wp.spatial_vector(-n, wp.cross(lever1, -n))
+
+    signed_dist = wp.dot(n, p0_adj - p1_adj)
+    if linear_gap != 0:
+        signed_dist = wp.dot(n, p0_adj_prev - p1_adj_prev) + dt * (wp.dot(J0, vel0) + wp.dot(J1, vel1))
+    return J0, J1, signed_dist
+
+
+@wp.func
+def contact_complementarity(
+    signed_dist: float,
+    f_n: float,
+    dt: float,
+    effective_mass: float,
+    fb_eps_sq: float,
+    contact_mode: wp.int32,
+):
+    """The normal row's NCP function φ_n(signed_dist, λ_n) and its two partial
+    derivatives (dφ/d signed_dist, dφ/dλ_n)."""
+    precond = wp.pow(dt, 2.0) * effective_mass
+    if contact_mode == CONTACT_EQUALITY:
+        # Structural relaxation: persistent contact. The complementarity
+        # FB(signed_dist, lambda_n) >= 0 is replaced by the bilateral equality
+        # signed_dist + alpha*lambda_n = 0, i.e. phi = signed_dist with
+        # dphi/d(signed_dist) = 1 and dphi/d(lambda_n) = 0. The collision set
+        # is untouched (RELAXATION_BRANCH.md §5): what is removed is the
+        # decision about which detected contacts are active, not the detection.
+        #
+        # lambda_n becomes sign-free, and lambda_n < 0 is the certificate --
+        # "this contact should have separated", i.e. a wheel that ought to be
+        # airborne. Exact and discrete, computable from this rung's own output.
+        return signed_dist, 1.0, 0.0
+    return scaled_fisher_burmeister_diff(signed_dist, f_n, CONTACT_FB_ALPHA, precond, fb_eps_sq)
+
+
+@wp.func
 def compute_contact_core(
     body0: int,
     body1: int,
@@ -75,67 +159,19 @@ def compute_contact_core(
 ):
     """
     Computes all Jacobians and contact residuals dynamically.
-
-    linear_gap != 0: the gap is linearised at the previous pose,
-    s = s(q⁻) + dt (J0·vel0 + J1·vel1), consistent with J (also at q⁻);
-    otherwise s is evaluated at the current pose (body-fixed contact points).
     Array-agnostic, supporting both standard and batched execution.
     """
-    # Jacobian calculation is based on PREVIOUS poses
-    p0_world_prev = wp.transform_point(pose0_prev, p0_local)
-    p0_adj_prev = p0_world_prev - (thickness0 * n)
-    p1_world_prev = wp.transform_point(pose1_prev, p1_local)
-    p1_adj_prev = p1_world_prev + (thickness1 * n)
-
-    # Penetration depth is based on CURRENT poses
-    p0_world = wp.transform_point(pose0, p0_local)
-    p0_adj = p0_world - (thickness0 * n)
-    p1_world = wp.transform_point(pose1, p1_local)
-    p1_adj = p1_world + (thickness1 * n)
-
-    # Compute Jacobians ONLY for dynamic bodies
-    J0 = wp.spatial_vector()
-    if body0 >= 0:
-        com0_world_prev = wp.transform_point(pose0_prev, com0)
-        lever0 = p0_adj_prev - com0_world_prev
-        J0 = wp.spatial_vector(n, wp.cross(lever0, n))
-
-    J1 = wp.spatial_vector()
-    if body1 >= 0:
-        com1_world_prev = wp.transform_point(pose1_prev, com1)
-        lever1 = p1_adj_prev - com1_world_prev
-        J1 = wp.spatial_vector(-n, wp.cross(lever1, -n))
-
-    # --- 1. Compute Signed Distance ---
-    signed_dist = wp.dot(n, p0_adj - p1_adj)
-    if linear_gap != 0:
-        signed_dist = wp.dot(n, p0_adj_prev - p1_adj_prev) + dt * (wp.dot(J0, vel0) + wp.dot(J1, vel1))
-
-    # --- 2. Compute Effective Mass ---
+    J0, J1, signed_dist = contact_jacobians_and_gap(
+        body0, body1, n, p0_local, p1_local, thickness0, thickness1, pose0, com0, pose1, com1,
+        pose0_prev, pose1_prev, dt, vel0, vel1, linear_gap,
+    )
     effective_mass = compute_effective_mass(
         pose0_prev, pose1_prev, J0, J1, m_inv0, I_inv0, m_inv1, I_inv1, body0, body1
     )
-    precond = wp.pow(dt, 2.0) * effective_mass
+    phi_n, dphi_dc_n, dphi_dlambda_n = contact_complementarity(
+        signed_dist, f_n, dt, effective_mass, fb_eps_sq, contact_mode
+    )
 
-    # --- 3. Fisher-Burmeister Complementarity ---
-    if contact_mode == CONTACT_EQUALITY:
-        # Structural relaxation: persistent contact. The complementarity
-        # FB(signed_dist, lambda_n) >= 0 is replaced by the bilateral equality
-        # signed_dist + alpha*lambda_n = 0, i.e. phi = signed_dist with
-        # dphi/d(signed_dist) = 1 and dphi/d(lambda_n) = 0. The collision set
-        # is untouched (RELAXATION_BRANCH.md §5): what is removed is the
-        # decision about which detected contacts are active, not the detection.
-        #
-        # lambda_n becomes sign-free, and lambda_n < 0 is the certificate --
-        # "this contact should have separated", i.e. a wheel that ought to be
-        # airborne. Exact and discrete, computable from this rung's own output.
-        phi_n = signed_dist
-        dphi_dc_n = 1.0
-        dphi_dlambda_n = 0.0
-    else:
-        phi_n, dphi_dc_n, dphi_dlambda_n = scaled_fisher_burmeister_diff(signed_dist, f_n, CONTACT_FB_ALPHA, precond, fb_eps_sq)
-
-    # --- 4. Final Solver Terms ---
     J_hat_0 = dphi_dc_n * J0
     J_hat_1 = dphi_dc_n * J1
 

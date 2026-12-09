@@ -34,7 +34,7 @@ HERE = pathlib.Path(__file__).parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT))
-from exact_friction import true_residual  # noqa: E402
+from residual_check import true_residual  # noqa: E402
 from examples.helhest.common import create_helhest_model  # noqa: E402
 
 wp.init()
@@ -121,7 +121,6 @@ def main():
     configs = {
         "default": base,
         "default nodamp": variant(base, compliance=nd),
-        "ac": variant(base, nr=dict(friction_model="ac", contact_linearization="exact"), linear=gm, compliance=nd),
         "fbsoc": variant(base, nr=dict(friction_model="fbsoc"), linear=gm, compliance=nd),
     }
     model = build_model()

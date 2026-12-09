@@ -18,14 +18,11 @@ convergence. CUDA only (the barrier is a native __syncthreads).
 """
 
 import warp as wp
-from ostrich.mechanics import compute_spatial_momentum
+
+from .block_utils import jdot
+from .block_utils import scatter_inv_mass_Jt
 
 _FLT_MIN = wp.constant(wp.float32(1.1754944e-38))  # denormal guard, as in pcr_solver
-
-
-@wp.func_native("__syncthreads();")
-def _block_sync():
-    ...
 
 
 @wp.func
@@ -54,38 +51,13 @@ def _matvec(
 ):
     """dst = A src on the listed rows (mask != 0), as SystemOperator; rows
     with mask <= 0 get 0. Unlisted rows of dst are not touched (they are 0)."""
-    _block_sync()  # previous readers of dyn are done
-    k = lane
-    while k < n_b:
-        dyn[w, k] = wp.spatial_vector()
-        k += nt
-    _block_sync()
-    k = lane
-    while k < n_act:
-        i = rows[w, k]
-        xi = src[w, i]
-        b1 = body_idx[w, i, 0]
-        b2 = body_idx[w, i, 1]
-        if b1 >= 0:
-            wp.atomic_add(dyn, w, b1, compute_spatial_momentum(
-                inv_mass[w, b1], inv_inertia[w, b1], xi * J_values[w, i, 0]))
-        if b2 >= 0:
-            wp.atomic_add(dyn, w, b2, compute_spatial_momentum(
-                inv_mass[w, b2], inv_inertia[w, b2], xi * J_values[w, i, 1]))
-        k += nt
-    _block_sync()
+    scatter_inv_mass_Jt(w, lane, nt, n_act, n_b, rows, src, J_values, body_idx, inv_mass, inv_inertia, dyn)
     k = lane
     while k < n_act:
         i = rows[w, k]
         v = float(0.0)
         if mask[w, i] > 0.0:
-            b1 = body_idx[w, i, 0]
-            b2 = body_idx[w, i, 1]
-            if b1 >= 0:
-                v += wp.dot(J_values[w, i, 0], dyn[w, b1])
-            if b2 >= 0:
-                v += wp.dot(J_values[w, i, 1], dyn[w, b2])
-            v += (C_values[w, i] + reg) * src[w, i]
+            v = jdot(J_values, body_idx, dyn, w, i) + (C_values[w, i] + reg) * src[w, i]
         dst[w, i] = v
         k += nt
 

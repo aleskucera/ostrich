@@ -22,7 +22,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import helhest_obstacle as H  # noqa: E402
-from exact_friction import true_residual  # noqa: E402
+from residual_check import true_residual  # noqa: E402
 
 STEPS, ITERS = 200, 32
 
@@ -59,8 +59,7 @@ def main():
         "Default (lagged friction weight, PCR)": H.variant(base, nr=dict(atol=0.0, max_iters=ITERS)),
         "C: fbsoc (SOC Fischer-Burmeister, GMRES)": H.variant(
             base, nr=dict(atol=0.0, max_iters=ITERS, friction_model="fbsoc", contact_gap="linear"),
-            linear=dict(solver="gmres"), compliance=dict(contact=0.0),
-            relaxation=dict(friction_load_gate=-1e30)),
+            linear=dict(solver="gmres"), compliance=dict(contact=0.0)),
     }
     model = H.build_model()
     data = {name: histories(model, cfg) for name, cfg in configs.items()}
