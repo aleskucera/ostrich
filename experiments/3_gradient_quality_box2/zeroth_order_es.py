@@ -45,7 +45,7 @@ from ostrich import (
     RenderingConfig,
     SimulationConfig,
 )
-from ostrich.collision.config import ContactReductionConfig
+from ostrich.contact_processing.config import ContactReductionConfig
 import newton
 
 from examples.helhest_junior.common import create_helhest_junior_model

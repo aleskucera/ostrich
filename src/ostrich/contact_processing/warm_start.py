@@ -19,7 +19,7 @@ The component lives parallel to ``ContactReducer`` because:
   - the warm-starter relies on the reducer's stable per-pair structure
     (matching is done within (b0, b1) groups, with K survivors per
     pair after reduction),
-  - keeping them as siblings under ``ostrich/collision/`` makes the
+  - keeping them as siblings under ``ostrich/contact_processing/`` makes the
     contact-pipeline pre-processing obvious from the package layout.
 """
 from __future__ import annotations

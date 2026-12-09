@@ -29,7 +29,7 @@ from ostrich import OstrichDifferentiableSimulator
 from ostrich import OstrichEngineConfig
 from ostrich import RenderingConfig
 from ostrich import SimulationConfig
-from ostrich.collision import ContactReductionConfig
+from ostrich.contact_processing import ContactReductionConfig
 
 from examples.helhest_junior.common import create_helhest_junior_model
 from examples.helhest_junior.common import HelhestJuniorConfig

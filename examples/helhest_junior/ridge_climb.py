@@ -36,7 +36,7 @@ from ostrich import NewtonRaphsonConfig
 from ostrich import OstrichDifferentiableSimulator
 from ostrich import RenderingConfig
 from ostrich import SimulationConfig
-from ostrich.collision import ContactReductionConfig
+from ostrich.contact_processing import ContactReductionConfig
 from ostrich.core.engine_config import OstrichEngineConfig
 from newton import Model
 

@@ -52,7 +52,7 @@ from ostrich import ProfilingConfig
 from ostrich import RenderingConfig
 from ostrich import SimulationConfig
 from ostrich import WarmStartConfig
-from ostrich.collision import ContactReductionConfig
+from ostrich.contact_processing import ContactReductionConfig
 from ostrich.simulation.sim_config import SyncMode
 
 try:
