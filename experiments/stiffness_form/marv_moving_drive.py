@@ -1,6 +1,6 @@
 """Interactive MARV with moving-shape tracks (marv_moving.py: the capsules are
 shapes of the flipper bodies, moved along the track path each step) in the
-examples/marv_tracked/control.py box scene, friction model C with contact
+examples/marv_tracked/control.py box scene, nr.friction_model="fbsoc" with contact
 compliance 1e-5 and tangential compliance 1e-6.
 
 Driven belts (default): the keys set the belt motors' target speed; each belt's

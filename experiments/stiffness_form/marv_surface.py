@@ -140,12 +140,12 @@ def main():
     full = dict(atol=0.0, max_iters=ITERS)
     configs = {
         "Default (lagged friction weight, PCR)": variant(base, nr=full),
-        "C: fbsoc, GMRES 26 (Helhest setting)": variant(
+        "fbsoc, GMRES 26 (Helhest setting)": variant(
             base, nr=dict(friction_model="fbsoc", contact_gap="linear", **full), linear=dict(solver="gmres"),
             compliance=dict(contact=0.0)),
         # ~1700 unknowns: 26 GMRES iterations leave the Newton step inexact (linear
         # outer convergence); 60 at tol 1e-6 restores the fast rate.
-        "C: fbsoc, GMRES 60": variant(
+        "fbsoc, GMRES 60": variant(
             base, nr=dict(friction_model="fbsoc", contact_gap="linear", **full),
             linear=dict(solver="gmres", max_iters=60, tol=1e-6, atol=1e-9),
             compliance=dict(contact=0.0)),

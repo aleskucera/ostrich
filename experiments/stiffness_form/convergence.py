@@ -57,7 +57,7 @@ def main():
     base = H.base_config()
     configs = {
         "Default (lagged friction weight, PCR)": H.variant(base, nr=dict(atol=0.0, max_iters=ITERS)),
-        "C: fbsoc (SOC Fischer-Burmeister, GMRES)": H.variant(
+        "fbsoc (cone Fischer-Burmeister, GMRES)": H.variant(
             base, nr=dict(atol=0.0, max_iters=ITERS, friction_model="fbsoc", contact_gap="linear"),
             linear=dict(solver="gmres"), compliance=dict(contact=0.0)),
     }
