@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 import warp as wp
 
-from ostrich.collision.fps import FPS_LOCAL
-from ostrich.collision.fps import fps_per_pair_kernel
-from ostrich.collision.fps import fps_prepare_kernel
+from ostrich.contact_processing.fps import FPS_LOCAL
+from ostrich.contact_processing.fps import fps_per_pair_kernel
+from ostrich.contact_processing.fps import fps_prepare_kernel
 
 
 def _reference_keep(count, b0, b1, depth, mid, K):
