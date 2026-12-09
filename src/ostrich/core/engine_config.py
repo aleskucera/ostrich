@@ -234,7 +234,11 @@ class ComplianceConfig:
     # tangential (slip c λ_f per step). Small values (MARV: 1e-5 and 1e-6)
     # make the forces unique where rigid contact leaves them undetermined --
     # several coplanar contacts on one body, sticking contacts squeezing a
-    # rigid body sideways -- and cut Newton iterations.
+    # rigid body sideways -- and cut Newton iterations. Rigid (0), Newton can
+    # hunt between equally valid load splits there: capped iterations and
+    # millimetre bounces (a cylinder rolling on its two rim contacts does this
+    # in most runs; 1e-6 removes it). The give is per contact, c λ_n, so it
+    # grows with load: a 1000 kg box on four contacts sinks ~3 mm at 1e-6.
     fbsoc_normal: float = 0.0
     fbsoc_tangential: float = 0.0
 
