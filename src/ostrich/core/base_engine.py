@@ -2,8 +2,8 @@ from typing import Optional
 
 import numpy as np
 import warp as wp
-from ostrich.collision import build_reducer
-from ostrich.collision.warm_start import ContactWarmStarter
+from ostrich.contact_processing import build_reducer
+from ostrich.contact_processing.warm_start import ContactWarmStarter
 from ostrich.optim import JacobiPreconditioner
 from ostrich.optim import PCRSolver
 from ostrich.optim import SystemLinearData

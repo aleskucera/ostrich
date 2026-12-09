@@ -51,7 +51,7 @@ from ostrich import (
     RenderingConfig,
     SimulationConfig,
 )
-from ostrich.collision.config import ContactReductionConfig
+from ostrich.contact_processing.config import ContactReductionConfig
 
 from examples.helhest_junior.common import create_helhest_junior_model
 from examples.helhest_junior.replay_real import BOX_CENTER, BOX_HALF_EXTENTS

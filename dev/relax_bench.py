@@ -32,7 +32,7 @@ from ostrich import NewtonRaphsonConfig
 from ostrich import OstrichEngineConfig
 from ostrich import RelaxationConfig
 from ostrich import WarmStartConfig
-from ostrich.collision import ContactReductionConfig
+from ostrich.contact_processing import ContactReductionConfig
 from ostrich.core.model_builder import OstrichModelBuilder
 
 from examples.helhest.common import create_helhest_model

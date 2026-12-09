@@ -20,7 +20,7 @@ from ostrich import LoggingConfig
 from ostrich import NewtonRaphsonConfig
 from ostrich import RenderingConfig
 from ostrich import SimulationConfig
-from ostrich.collision import ContactReductionConfig
+from ostrich.contact_processing import ContactReductionConfig
 from ostrich.core.engine_config import OstrichEngineConfig
 from ostrich.core.types import JointMode
 

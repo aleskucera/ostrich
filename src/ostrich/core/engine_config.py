@@ -25,7 +25,7 @@ Newton solvers which keep their own conventions.
 from dataclasses import dataclass, field, fields
 from typing import Any, Optional
 
-from ostrich.collision import ContactReductionConfig
+from ostrich.contact_processing import ContactReductionConfig
 
 from ostrich.profiling import VALID_MODES as _VALID_PROFILING_MODES
 
@@ -358,7 +358,7 @@ class LinesearchConfig:
 class WarmStartConfig:
     """Cross-step contact warm-start + cold-start heuristics for unmatched contacts.
 
-    See `ostrich/collision/warm_start.py` for the predicted-position
+    See `ostrich/contact_processing/warm_start.py` for the predicted-position
     matching algorithm and the three cold-start terms.
     """
 
