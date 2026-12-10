@@ -2,7 +2,10 @@
 Deflated PCR (DPCR) with unit-vector deflation on a row set S.
 
 S holds the joint and control rows (always the first `offset_n` rows) and,
-optionally, contact rows picked per system by the AMG strength of connection.
+optionally, contact rows picked per system, either as the top rows by a score
+(the AMG strength of connection, or the raw stiffness ratio rho) or, in "DPCR with
+rho-pivoted Cholesky", by a pivoted Cholesky on the Schur-updated stiffness ratio
+(see `RowDeflation._select_pivots`).
 With Z = unit vectors on S the Galerkin projection simplifies to
 
     AZ = A[:, S],   E = Zᵀ A Z = A_SS,   P = I − AQ,   Q = Z E⁻¹ Zᵀ,
@@ -110,6 +113,25 @@ def _strength_pair_kernel(
     a_rj = _row_coupling(world_idx, r, j, J_values, constraint_body_idx, body_inv_mass, world_inv_inertia)
     if a_rj != 0.0:
         wp.atomic_max(score, world_idx, r, wp.abs(a_rj) / wp.sqrt(diag[world_idx, r] * diag[world_idx, j]))
+
+
+@wp.kernel
+def _rho_score_kernel(
+    first_candidate: int,
+    constraint_active_mask: wp.array(dtype=wp.float32, ndim=2),
+    C_values: wp.array(dtype=wp.float32, ndim=2),
+    regularization: float,
+    diag: wp.array(dtype=wp.float32, ndim=2),
+    score: wp.array(dtype=wp.float32, ndim=2),
+):
+    """score = raw stiffness ratio (A_rr − c_r) / c_r, c = C + regularization, on active
+    candidate rows; −1 elsewhere."""
+    world_idx, r = wp.tid()
+    s = float(-1.0)
+    if r >= first_candidate and constraint_active_mask[world_idx, r] > 0.0:
+        c = C_values[world_idx, r] + regularization
+        s = (diag[world_idx, r] - c) / c
+    score[world_idx, r] = s
 
 
 @wp.kernel
@@ -614,27 +636,163 @@ def _schur_inv_diag_kernel(
     P_inv_diag[world_idx, i] = 1.0 / (d + 1.0e-6)
 
 
+@wp.kernel
+def _schur_diag_kernel(
+    constraint_active_mask: wp.array(dtype=wp.float32, ndim=2),
+    in_S: wp.array(dtype=wp.int32, ndim=2),
+    diag: wp.array(dtype=wp.float32, ndim=2),
+    Y: wp.array(dtype=wp.float32, ndim=3),
+    d: wp.array(dtype=wp.float32, ndim=2),
+):
+    """d_i = diag(A_F)_i = A_ii − ‖L⁻¹ A[S, i]‖² on active rows outside S, 0 elsewhere."""
+    world_idx, i = wp.tid()
+    v = float(0.0)
+    if constraint_active_mask[world_idx, i] > 0.0 and in_S[world_idx, i] == 0:
+        v = diag[world_idx, i]
+        for c in range(Y.shape[1]):
+            v -= Y[world_idx, c, i] * Y[world_idx, c, i]
+    d[world_idx, i] = v
+
+
+@wp.func
+def _pivot_rho(
+    world_idx: int,
+    i: int,
+    first_candidate: int,
+    constraint_active_mask: wp.array(dtype=wp.float32, ndim=2),
+    in_S: wp.array(dtype=wp.int32, ndim=2),
+    C_values: wp.array(dtype=wp.float32, ndim=2),
+    regularization: float,
+    d: wp.array(dtype=wp.float32, ndim=2),
+) -> float:
+    """Schur-updated stiffness ratio (d_i − c_i) / c_i, c = C + regularization, of a
+    candidate row (active contact row outside S); −1 for every other row."""
+    if i < first_candidate or constraint_active_mask[world_idx, i] == 0.0 or in_S[world_idx, i] != 0:
+        return -1.0
+    c = C_values[world_idx, i] + regularization
+    return (d[world_idx, i] - c) / c
+
+
+@wp.kernel
+def _pivot_max_kernel(
+    m: int,
+    first_candidate: int,
+    constraint_active_mask: wp.array(dtype=wp.float32, ndim=2),
+    in_S: wp.array(dtype=wp.int32, ndim=2),
+    C_values: wp.array(dtype=wp.float32, ndim=2),
+    regularization: float,
+    d: wp.array(dtype=wp.float32, ndim=2),
+    best_rho: wp.array(dtype=wp.float32, ndim=2),
+):
+    """best_rho[m] = max(tau, max_i rho_i); best_rho starts at tau."""
+    world_idx, i = wp.tid()
+    rho = _pivot_rho(world_idx, i, first_candidate, constraint_active_mask, in_S, C_values, regularization, d)
+    if rho > best_rho[world_idx, m]:
+        wp.atomic_max(best_rho, world_idx, m, rho)
+
+
+@wp.kernel
+def _pivot_argmax_kernel(
+    m: int,
+    first_candidate: int,
+    tau: float,
+    constraint_active_mask: wp.array(dtype=wp.float32, ndim=2),
+    in_S: wp.array(dtype=wp.int32, ndim=2),
+    C_values: wp.array(dtype=wp.float32, ndim=2),
+    regularization: float,
+    d: wp.array(dtype=wp.float32, ndim=2),
+    best_rho: wp.array(dtype=wp.float32, ndim=2),
+    best_idx: wp.array(dtype=wp.int32, ndim=2),
+):
+    """best_idx[m] = the smallest row with rho_i = best_rho[m] >= tau; stays N_c if none."""
+    world_idx, i = wp.tid()
+    rho = _pivot_rho(world_idx, i, first_candidate, constraint_active_mask, in_S, C_values, regularization, d)
+    if rho >= tau and rho == best_rho[world_idx, m]:
+        wp.atomic_min(best_idx, world_idx, m, i)
+
+
+@wp.kernel
+def _pivot_column_kernel(
+    m: int,
+    slot: int,
+    best_idx: wp.array(dtype=wp.int32, ndim=2),
+    J_values: wp.array(dtype=wp.spatial_vector, ndim=3),
+    constraint_body_idx: wp.array(dtype=wp.int32, ndim=3),
+    constraint_active_mask: wp.array(dtype=wp.float32, ndim=2),
+    C_values: wp.array(dtype=wp.float32, ndim=2),
+    body_inv_mass: wp.array(dtype=wp.float32, ndim=2),
+    world_inv_inertia: wp.array(dtype=wp.mat33, ndim=2),
+    regularization: float,
+    rows: wp.array(dtype=wp.int32, ndim=2),
+    in_S: wp.array(dtype=wp.int32, ndim=2),
+    d: wp.array(dtype=wp.float32, ndim=2),
+    AZt: wp.array(dtype=wp.float32, ndim=3),
+    Y: wp.array(dtype=wp.float32, ndim=3),
+    L: wp.array(dtype=wp.float32, ndim=3),
+):
+    """One step of the pivoted Cholesky: adds the pivot p = best_idx[m] to S at `slot`.
+
+    AZt[slot] = A[:, p];  l_i = (A_ip − Σ_{c<slot} Y[c, i] Y[c, p]) / sqrt(d_p) on the rows
+    outside S, stored as Y[slot] = (L⁻¹ A[S, :])_slot;  d_i −= l_i²;  row `slot` of L =
+    (Y[0:slot, p], sqrt(d_p)), which extends the factor of A_SS. Without a pivot the slot
+    keeps row −1, the zero AZt column and the identity row of L from the joint/control factor.
+    """
+    world_idx, i = wp.tid()
+    p = best_idx[world_idx, m]
+    if p >= d.shape[1]:
+        return
+    dp = wp.sqrt(d[world_idx, p])  # not written by this launch: thread p leaves d_p as is
+    a = float(0.0)
+    if constraint_active_mask[world_idx, i] > 0.0:
+        a = _row_coupling(world_idx, i, p, J_values, constraint_body_idx, body_inv_mass, world_inv_inertia)
+        if i == p:
+            a += C_values[world_idx, p] + regularization
+    AZt[world_idx, slot, i] = a
+    l = float(0.0)
+    if i == p:
+        rows[world_idx, slot] = p
+        in_S[world_idx, p] = 1
+        for c in range(slot):
+            L[world_idx, slot, c] = Y[world_idx, c, p]
+        L[world_idx, slot, slot] = dp
+    elif constraint_active_mask[world_idx, i] > 0.0 and in_S[world_idx, i] == 0:
+        v = a
+        for c in range(slot):
+            v -= Y[world_idx, c, i] * Y[world_idx, c, p]
+        l = v / dp
+        d[world_idx, i] = d[world_idx, i] - l * l
+    Y[world_idx, slot, i] = l
+
+
 class RowDeflation:
     """Shared state of unit-vector deflation on the row set S.
 
-    S = the first `num_fixed_rows` rows (joint + control) followed by
-    `strength_rows` contact rows chosen per system. A slot of S that is unused
-    (no candidate left, or an inactive row) gets an identity column in E and a
-    zero column in AZ, so E stays SPD and the slot has no effect.
+    S = the first `num_fixed_rows` rows (joint + control) followed by either the
+    `strength_rows` contact rows with the highest `row_score` ("strength": strength
+    of connection, "rho": raw stiffness ratio), or up to
+    `max_pivots` contact rows chosen by the rho-pivoted Cholesky (DPCR with
+    rho-pivoted Cholesky). A slot of S that is unused (no candidate left, or an
+    inactive row) gets an identity column in E and a zero column in AZ, so E
+    stays SPD and the slot has no effect.
     """
 
     def __init__(self, engine, num_fixed_rows: int, strength_rows: int, regularization: float,
-                 einv_mode: str = "auto"):
+                 einv_mode: str = "auto", max_pivots: int = 0, rho_tau: float = 1e2,
+                 row_score: str = "strength"):
         self.engine = engine
         self.num_fixed_rows = num_fixed_rows
         self.strength_rows = strength_rows
+        self.row_score = row_score
+        self.max_pivots = max_pivots
+        self.rho_tau = rho_tau
         self.regularization = regularization
 
         dims = engine.dims
         self.rows = engine.data.deflation_rows
         self.L = engine.data.deflation_L
         self.k = self.rows.shape[1]
-        assert self.k == num_fixed_rows + strength_rows and self.k > 0
+        assert strength_rows == 0 or max_pivots == 0
+        assert self.k == num_fixed_rows + strength_rows + max_pivots and self.k > 0
 
         shape_k = (dims.N_w, self.k)
         with wp.ScopedDevice(engine.device):
@@ -652,6 +810,10 @@ class RowDeflation:
             self.any_failure = wp.zeros((1,), dtype=wp.int32)
             # 1 for a world whose strength rows were dropped in the last refactor (see update)
             self.strength_dropped = wp.zeros((dims.N_w,), dtype=wp.int32)
+            if max_pivots > 0:
+                self.schur_d = wp.zeros((dims.N_w, dims.N_c), dtype=wp.float32)
+                self.best_rho = wp.zeros((dims.N_w, max_pivots), dtype=wp.float32)
+                self.best_idx = wp.zeros((dims.N_w, max_pivots), dtype=wp.int32)
         self._init_factorization(engine.device)
         if einv_mode == "triangular" and self._tile_solve is None:
             raise ValueError(f"deflation einv_mode 'triangular' is not available for k = {self.k} on "
@@ -755,6 +917,8 @@ class RowDeflation:
 
         refactor=False keeps S and the factor currently in EngineData (e.g. loaded
         from the TrajectoryBuffer) and only rebuilds AZ, L⁻¹ (and E⁻¹) from that factor.
+        With max_pivots > 0 the joint/control rows are factored first and the pivots
+        extend that factor row by row (`_select_pivots`).
         The factor, L⁻¹ and E⁻¹ come from `_factor` (see `_init_factorization`);
         E⁻¹ is built and applied as a dense product only with einv_mode "explicit".
         """
@@ -769,7 +933,11 @@ class RowDeflation:
         if refactor:
             wp.launch(_init_rows_kernel, dim=(dims.N_w, self.k), inputs=[self.num_fixed_rows], outputs=[self.rows],
                       device=dev)
-            if self.strength_rows > 0:
+            if self.strength_rows > 0 and self.row_score == "rho":
+                wp.launch(_rho_score_kernel, dim=(dims.N_w, dims.N_c),
+                          inputs=[self.num_fixed_rows, mask, C, self.regularization, self.diag],
+                          outputs=[self.score], device=dev)
+            elif self.strength_rows > 0:
                 wp.launch(_init_selection_kernel, dim=(dims.N_w, dims.N_c), inputs=[self.num_fixed_rows, mask],
                           outputs=[self.score], device=dev)
                 wp.launch(
@@ -777,11 +945,15 @@ class RowDeflation:
                     inputs=[self.num_fixed_rows, J, bidx, mask, minv, Iinv, self.diag],
                     outputs=[self.score], device=dev,
                 )
+            if self.strength_rows > 0:
                 wp.launch(_select_rows_kernel, dim=(dims.N_w, dims.N_c), inputs=[self.num_fixed_rows, self.score],
                           outputs=[self.rows], device=dev)
 
         self._build_az()
         self._factor(refactor)
+        if refactor and self.max_pivots > 0:
+            self._select_pivots()
+            self._factor(False)  # L⁻¹ (and E⁻¹) of the extended factor
         if refactor and self.strength_rows > 0:
             # Hotfix (2026-12-01, docs/deflation-study/to_do.md item 4): strength rows can make
             # A_SS singular in float32 although each is fine alone (e.g. more than 6 contact rows
@@ -791,6 +963,35 @@ class RowDeflation:
             wp.launch(_any_failure_kernel, dim=dims.N_w, inputs=[self.factor_failure], outputs=[self.any_failure],
                       device=dev)
             wp.capture_if(self.any_failure, on_true=self._drop_strength_rows_and_refactor)
+
+    def _select_pivots(self):
+        """DPCR with rho-pivoted Cholesky: greedy pivoted Cholesky on top of the
+        joint/control factor in L / L⁻¹. Each round adds the candidate contact row with
+        the largest Schur-updated ratio rho_i = (d_i − c_i) / c_i, if it is >= rho_tau,
+        and updates the Schur diagonal d. Every pivot has d_p >= (1 + rho_tau) c_p > 0,
+        so the extended factor cannot break down. The number of launches is fixed
+        (3 per round), so this is CUDA-graph capturable; rounds without a candidate do
+        nothing. Leaves rows, in_S, AZt and L for the extended S; L⁻¹ is stale."""
+        dims, dev = self.engine.dims, self.engine.device
+        J, bidx, mask, C, minv, Iinv = self._system_inputs()
+        nf = self.num_fixed_rows
+        wp.launch(_linv_az_kernel, dim=(dims.N_w, self.k, dims.N_c), inputs=[self.in_S, self.Linv, self.AZt],
+                  outputs=[self.Y], device=dev)
+        wp.launch(_schur_diag_kernel, dim=(dims.N_w, dims.N_c), inputs=[mask, self.in_S, self.diag, self.Y],
+                  outputs=[self.schur_d], device=dev)
+        self.best_rho.fill_(self.rho_tau)
+        self.best_idx.fill_(dims.N_c)
+        for m in range(self.max_pivots):
+            wp.launch(_pivot_max_kernel, dim=(dims.N_w, dims.N_c),
+                      inputs=[m, nf, mask, self.in_S, C, self.regularization, self.schur_d],
+                      outputs=[self.best_rho], device=dev)
+            wp.launch(_pivot_argmax_kernel, dim=(dims.N_w, dims.N_c),
+                      inputs=[m, nf, self.rho_tau, mask, self.in_S, C, self.regularization, self.schur_d,
+                              self.best_rho],
+                      outputs=[self.best_idx], device=dev)
+            wp.launch(_pivot_column_kernel, dim=(dims.N_w, dims.N_c),
+                      inputs=[m, nf + m, self.best_idx, J, bidx, mask, C, minv, Iinv, self.regularization],
+                      outputs=[self.rows, self.in_S, self.schur_d, self.AZt, self.Y, self.L], device=dev)
 
     def _build_az(self):
         dims, dev = self.engine.dims, self.engine.device

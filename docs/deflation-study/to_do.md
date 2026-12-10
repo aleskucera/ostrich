@@ -4,45 +4,47 @@ Open issues found on 2026-11-27, when the in-engine figures (Figures 4, 5
 and 7 of `latex-theory/`) were compared with the offline results and the
 text.
 
-## 1. The speed claim of §7.1 does not hold in the engine
+## 1. The speed claim of §7.1 does not hold in the engine (partly resolved)
 
 §7.1 ("Evidence so far") says DPCR lowers the GPU time per solve at W = 1
 from about 0.63 to 0.35 ms (obstacle) and from 0.84 to 0.51 ms (terrain),
-taken from the offline Figure 3 (`fig:deflation-z-sources-time`). In the
-engine (Figure 5, `fig:engine-time`), DPCR is slower per Newton iteration
-than Jacobi PCR in 5 of 6 cases. Preconditioner setup + PCR solve, ms:
+taken from the offline Figure 3 (`fig:deflation-z-sources-time`). The first
+in-engine run (2026-11-27, GTX 1650, commit d41c7f3) found DPCR slower than
+Jacobi PCR in 5 of 6 cases, because the setup took 0.2–15 ms (Jacobi about
+0.01 ms).
 
-| scene | W | Jacobi PCR | DPCR | DPCR + 8 rows |
+Since then the factorization was rewritten: `tile_cholesky` (91dae11) and
+`factor_mode = "global_blocked"` for k without a fitting tile (MARV,
+49b1f82). Rerun 2026-12-01, RTX 3090, W = 1 (data:
+`latex-theory/presentation_figures/data.json`, key `time`). ms per Newton
+iteration, setup + PCR solve; per step = whole engine step:
+
+| scene | Jacobi PCR | DPCR (tri.) | DPCR + 8 rows (tri.) | per step: Jacobi / best DPCR |
 |---|---|---|---|---|
-| terrain | 1 | 0.60 | 0.73 | 0.56 |
-| chain | 1 | 0.61 | 0.91 | 1.06 |
-| marv | 1 | 0.63 | 1.82 | 2.08 |
-| terrain | 64 | 1.65 | 2.94 | 5.03 |
-| chain | 64 | 1.85 | 4.48 | 6.86 |
-| marv | 64 | 2.61 | 13.5 | 17.7 |
+| terrain | 0.005 + 0.46 | 0.031 + 0.49 | 0.059 + 0.21 | 8.6 / 5.2 |
+| chain | 0.005 + 0.48 | 0.055 + 0.48 | 0.070 + 0.52 | 8.1 / 1.2 (2 Newton its vs 15) |
+| marv | 0.005 + 0.57 | 0.79 + 1.30 (expl.) | n/a (no triangular) | 10.4 / 34.7 |
 
-The setup is what is slow (0.2–15 ms; Jacobi about 0.01 ms). Offline,
-Figure 3 treated the joint/control setup as nearly free. The solve itself
-also gains less than the iteration counts suggest: on the chain, DPCR needs
-1 iteration against 16, but its solve is only 2–3× faster.
+Resolved: the setup no longer dominates on terrain and chain (0.03–0.09
+ms), DPCR + 8 rows beats Jacobi on terrain per iteration and per step, and
+the run had no "Contact buffer overflowed" warnings.
 
-To do:
-- Profile the setup phase in `src/ostrich/optim/deflation.py` (row
-  selection, A Z, Cholesky and E⁻¹ of A_SS, diag(A_F)) and find which part
-  dominates and why it grows so steeply with W and with k (marv k = 120).
-- Check whether the PCR solve has a fixed cost per solve that hides the
-  saved iterations (e.g. it runs to the cap inside the CUDA graph instead
-  of stopping early).
-- Decide whether the setup can be done less often (once per time step
-  instead of per Newton iteration, or reused as in
-  `adjoint.reuse_deflation_factor`).
-- Then rewrite the evidence and weaknesses of §7.1 from the engine numbers,
-  not the offline estimate.
-
-Data: `figure_scripts/engine_time.py` → `test_scripts/deflation/engine_dpcr.py`
-(`forward_time`), GTX 1650 on AC power, commit d41c7f3. The run printed
-four "Contact buffer overflowed" warnings (3340–3386 > 3328 contacts); the
-contact buffer should be enlarged before the numbers are final.
+Still open:
+- MARV (k = 312) is still about 3x slower: setup 0.79 ms and a slower solve.
+- The PCR solve has a fixed cost per solve that hides the saved
+  iterations: plain DPCR's solve on terrain is 0.49 ms vs 0.46 for Jacobi
+  despite fewer iterations, and on the chain 1 iteration costs as much as
+  Jacobi's 16. Check whether it runs to the cap inside the CUDA graph
+  instead of stopping early.
+- W = 64 was not rerun after the new factorization; the steep growth with
+  W of the first run (terrain 1.65 vs 5.03 ms, marv 2.61 vs 17.7) is
+  unverified.
+- Decide whether the setup can be done less often (once per time step, or
+  reused as in `adjoint.reuse_deflation_factor`). Offline, reusing the row
+  selection within a step failed on stairs (see `research_findings.md`).
+- Rewrite the evidence and weaknesses of §7.1 from the engine numbers, not
+  the offline estimate; report per step as well as per Newton iteration
+  (the chain gains most through fewer Newton iterations).
 
 ## 2. On the chain, the engine's DPCR is a direct solve
 
@@ -81,6 +83,11 @@ To do:
 - Decide which preconditioner the engine should default to: diag(A_F) is
   needed for the adjoint (§7.2), but may cost forward iterations.
 - State the preconditioner in the captions of Figures 4, 5 and 7.
+
+Partial evidence (2026-12-10, wheeled DPCR runs
+`data/baselines/wheeled_dpcr8_{schur,full}`, 3 robots x 3 maps): the two
+diagonals perform about the same, except Jackal on stairs, where diag(A)
+hits the cap twice as often (11% vs 6%).
 
 ## 4. Strength rows can make A_SS singular (hotfix in place, fix properly)
 
@@ -129,6 +136,12 @@ To do:
   natural fix for the bad conditioning above.
 - Consider reducing duplicate contacts at the source (two end contacts of a
   capsule line contact give the same friction row along the axis).
+- Candidate fix, tested offline only: pivoted selection by the
+  Schur-updated stiffness ratio (§4, `sec:z-rho`). It is a pivoted
+  Cholesky that never accepts a pivot below (1 + τ)·c_p, so it skips
+  dependent rows by construction; on the wheeled systems it kept the
+  scaled A_SS at cond ~1e2–1e5 instead of up to 4e7. Not yet tried on the
+  MARV or in the engine.
 - Add a test that forces the fallback (two duplicate contact rows).
 - In the write-up (§4.2): the strength rule's 2x2 argument holds in exact
   arithmetic; in float32 it needs a guard against (near-)dependent rows.
@@ -173,3 +186,36 @@ To do:
 - Record the result in `research_findings.md`, then update the last item of
   "Limits of the bound" and "Scope and prior art" in §7.2: cite the source
   if the result is known, or say what is new.
+
+## 6. k sweep: how many extra rows, and can a small decision tree choose k?
+
+Background (`research_findings.md`, "In-engine row selection by ρ",
+2026-12-10): on the wheeled baselines ρ top-8 is at least as good as
+strength top-8, and the ρ-pivoted rule at τ = 1e2 needs more iterations
+because it picks only 1–5 rows. More stiff rows, even redundant ones, seem
+to reduce iterations, but the iterations-vs-k curve was never measured.
+
+Offline experiment on the stored systems (`data/baselines/wheeled*/`):
+- For each sampled NR system, sweep k ∈ {0, 2, 4, 8, 12, 16} with ρ top-k
+  (and fixed-count pivoting for comparison), Jacobi on diag(A_F), cap 26,
+  tol/atol 1e-3, float32; record PCR iterations and A_SS failures.
+- Oracle k per system: argmin of setup(k) + iterations(k) × cost per
+  iteration, with setup(k) and the per-iteration cost from the engine
+  timings (`engine_dpcr.py time`).
+- Train a depth-3 decision tree to predict the oracle k (or k bucket) from
+  cheap pre-selection features: ρ histogram of the contact rows (counts
+  above 1, 10, 1e2, 1e3), max ρ, number of bodies with stiff contact rows,
+  ‖b‖/atol, previous NR iteration's PCR iterations and k, NR iteration
+  index. Validate leave-one-robot-out.
+- Baselines the tree must beat: the best constant k (overall and per
+  robot), the rule k = min(#{ρ > τ}, k_max), and the pivoted rule's own
+  count.
+
+Things to keep in mind:
+- In the engine, unused slots still go through the k_max factorization, so
+  a smaller k saves setup time only with several compiled k sizes and a
+  graph-conditional branch (`wp.capture_if`). Gain is bounded by the setup
+  share (~0.05 of ~0.25 ms per Newton iteration on terrain).
+- Even without a tree, the curves decide the default k and whether
+  "more stiff rows help" saturates.
+- Record results in `research_findings.md`.

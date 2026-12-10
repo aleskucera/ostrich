@@ -1,4 +1,4 @@
-"""Deflated PCR (linear.deflation="joint_control") against dense solves.
+"""Deflated PCR (linear.deflation="joint_control" and "rho_pivoted") against dense solves.
 
 Scene: a velocity-controlled 3-link chain hanging from a fixed pivot next to a box
 resting on the ground, so the system has joint, control and contact rows.
@@ -118,8 +118,91 @@ def test_dpcr_matches_dense_solve(model, strength_rows):
     assert int(engine.deflation.factor_failure.numpy().max()) == 0
 
 
-def test_strength_rows_are_active_contact_rows(model):
-    engine = make_engine(model, 10, LinearSolverConfig(deflation="joint_control", deflation_strength_rows=4))
+def pivoted_select(A, c, forced, tau, kmax):
+    """Float64 reference of the rho-pivoted Cholesky: the forced rows, then repeatedly the
+    row with the largest (d_i − c_i) / c_i, d = diagonal of the current Schur complement,
+    while it is >= tau and fewer than kmax rows were added. Returns the added rows."""
+    d, Lc, S = np.diag(A).copy(), np.zeros((len(c), 0)), []
+
+    def add(p):
+        nonlocal Lc, d
+        col = (A[:, p] - Lc @ Lc[p]) / np.sqrt(d[p])
+        Lc, d = np.hstack([Lc, col[:, None]]), d - col * col
+        S.append(p)
+
+    for p in forced:
+        add(p)
+    picked = []
+    while len(picked) < kmax:
+        rho = (d - c) / c
+        rho[S] = -np.inf
+        p = int(np.argmax(rho))
+        if rho[p] < tau:
+            break
+        add(p)
+        picked.append(p)
+    return picked
+
+
+RHO_PIVOTED = dict(deflation="rho_pivoted", deflation_max_pivots=8, deflation_rho_tau=10.0)  # box: 3 of its 4 normals
+
+
+def test_rho_pivoted_matches_dense_solve(model):
+    engine = make_engine(model, 10, LinearSolverConfig(**RHO_PIVOTED, **TIGHT))
+    rec = SolveRecorder(engine)
+    rollout(model, engine, 10)
+    errors = np.array([e for e, _ in rec.records])
+    assert any(n > 0 for _, n in rec.records), "scene must produce contact rows"
+    assert errors.max() < 1e-3, f"max rel. error vs dense solve {errors.max():.1e}"
+    assert int(engine.deflation.factor_failure.numpy().max()) == 0
+
+
+def test_rho_pivoted_selection_matches_reference(model):
+    """The GPU pivots equal the float64 reference pivoted Cholesky (same rows, same order),
+    each pivot satisfies d_p >= (1 + tau) c_p, and the extended L is the factor of A_SS."""
+    engine = make_engine(model, 10, LinearSolverConfig(**RHO_PIVOTED))
+    rollout(model, engine, 10)
+    engine.preconditioner.update()
+    df, nf, tau = engine.deflation, engine.dims.offset_n, engine.deflation.rho_tau
+    Ad, _, act = dense_system(engine.A_op, engine.data.rhs)
+    c = engine.data.C_values.full.numpy()[0, act].astype(np.float64) + engine.A_op.regularization
+    ref = pivoted_select(Ad, c, list(np.nonzero(act < nf)[0]), tau, df.max_pivots)
+    rows = df.rows.numpy()[0]
+    picked = [int(np.searchsorted(act, r)) for r in rows[nf:] if r >= 0]
+    assert len(ref) > 0, "scene must have stiff contact rows"
+    assert picked == ref
+    assert np.all(rows[nf + len(picked):] == -1)
+
+    mask = engine.data.constr_active_mask.full.numpy()[0]
+    used = (rows >= 0) & (mask[np.maximum(rows, 0)] > 0)
+    pos = np.searchsorted(act, rows[used])
+    L = np.tril(df.L.numpy()[0].astype(np.float64))[np.ix_(used, used)]
+    np.testing.assert_allclose(L @ L.T, Ad[np.ix_(pos, pos)], rtol=1e-3, atol=1e-5)
+    diag_L = np.diag(L)[-len(picked):]
+    assert np.all(diag_L ** 2 >= (1 + tau) * c[picked] * (1 - 1e-3))
+
+
+def test_rho_rows_are_top_rho_rows(model):
+    """row_score "rho": the strength slots hold the top rows by raw (A_rr − c_r) / c_r."""
+    k = 8
+    engine = make_engine(model, 10, LinearSolverConfig(deflation="joint_control", deflation_strength_rows=k,
+                                                       deflation_row_score="rho"))
+    rollout(model, engine, 10)
+    engine.preconditioner.update()
+    nf = engine.dims.offset_n
+    Ad, _, act = dense_system(engine.A_op, engine.data.rhs)
+    c = engine.data.C_values.full.numpy()[0, act].astype(np.float64) + engine.A_op.regularization
+    rho = np.where(act >= nf, np.diag(Ad) / c - 1.0, -np.inf)
+    ref = set(act[np.argsort(-rho)[:k]])
+    assert len(ref) == k and np.sort(rho)[-k - 1] < 0.99 * np.sort(rho)[-k], "top k must be unambiguous"
+    rows = engine.data.deflation_rows.numpy()[0]
+    assert set(rows[nf:]) == ref
+
+
+@pytest.mark.parametrize("row_score", ["strength", "rho"])
+def test_strength_rows_are_active_contact_rows(model, row_score):
+    engine = make_engine(model, 10, LinearSolverConfig(deflation="joint_control", deflation_strength_rows=4,
+                                                       deflation_row_score=row_score))
     rollout(model, engine, 10)
     n_fixed = engine.dims.offset_n
     rows = engine.data.deflation_rows.numpy()[0]
@@ -259,8 +342,9 @@ def test_einv_mode_from_config(model):
 
 @pytest.mark.skipif(not wp.get_device("cuda:0").is_cuda if wp.get_cuda_device_count() else True,
                     reason="needs a CUDA device")
-def test_step_under_graph_capture(model):
-    engine = make_engine(model, 2, LinearSolverConfig(deflation="joint_control", deflation_strength_rows=4))
+@pytest.mark.parametrize("linear", [dict(deflation="joint_control", deflation_strength_rows=4), RHO_PIVOTED])
+def test_step_under_graph_capture(model, linear):
+    engine = make_engine(model, 2, LinearSolverConfig(**linear))
     state_in, state_out = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
     control = model.control()
@@ -285,11 +369,12 @@ def _backward(engine, buffer, steps, vel_seed):
 
 
 @pytest.mark.parametrize("reuse", [False, True])
-def test_adjoint_matches_dense_adjoint(model, reuse):
+@pytest.mark.parametrize("linear", [dict(deflation="joint_control"), RHO_PIVOTED])
+def test_adjoint_matches_dense_adjoint(model, reuse, linear):
     """The DPCR adjoint gradient equals the gradient with dense adjoint solves; reusing the
     forward factor stays close (it is one Newton update stale)."""
     steps = 8
-    engine = make_engine(model, steps, LinearSolverConfig(deflation="joint_control", **TIGHT),
+    engine = make_engine(model, steps, LinearSolverConfig(**linear, **TIGHT),
                          AdjointConfig(reuse_deflation_factor=reuse))
     buffer = TrajectoryBuffer(data=engine.data, contacts=engine.ostrich_contacts, dims=engine.dims,
                               num_steps=steps, device=model.device)

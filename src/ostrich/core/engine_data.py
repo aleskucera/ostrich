@@ -152,7 +152,7 @@ class EngineData:
         self.deflation_rows = None
         self.deflation_L = None
         if config.linear.deflation != "none":
-            k = dims.offset_n + config.linear.deflation_strength_rows
+            k = dims.offset_n + config.linear.deflation_extra_rows
             self.deflation_rows = _alloc((k,), wp.int32)
             self.deflation_L = _alloc((k, k), wp.float32)
 

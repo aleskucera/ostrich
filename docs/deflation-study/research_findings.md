@@ -802,3 +802,97 @@ with a symmetrised strength measure. The SPD theory (A-norm, κ_eff,
 Proposition 1) does not carry over; see deflated GMRES (Erhel, Burrage &
 Pohl 1996; Gaul, Gutknecht, Liesen & Nabben 2013). Not yet tested: offline
 joint/control elimination + GMRES on the stored fbsoc taros systems.
+
+## In-engine row selection by ρ: pivoted Cholesky and top-k (2026-12-10)
+
+Two new DPCR row-selection options in the engine (on top of a31950c, not
+committed at the time of writing), compared with the strength rule on the
+wheeled baselines. ρ_r = (A_rr − c_r)/c_r with c = C + regularization; see
+§4 `sec:z-rho` for the theory.
+
+**Engine options** (`src/ostrich/optim/deflation.py`, `LinearSolverConfig`)
+- *DPCR with rho-pivoted Cholesky*: `linear.deflation = "rho_pivoted"`,
+  `deflation_max_pivots` (16), `deflation_rho_tau` (1e2). Factors the
+  joint/control rows, then greedy pivoted Cholesky on the Schur-updated ρ:
+  each round adds the row with the largest ρˢ ≥ τ and appends one row to L,
+  using the column Y = L⁻¹A[S,:] that diag(A_F) needs anyway. No second full
+  factorization, only L⁻¹ is rebuilt. Fixed launch count (3 kernels × budget),
+  so it is CUDA-graph capturable; adjoint factor reuse works unchanged. Every
+  pivot has d_p ≥ (1+τ)c_p, so the singular-A_SS fallback (to_do item 4) is
+  not needed.
+- *DPCR + 8 ρ rows*: `deflation = "joint_control"`,
+  `deflation_strength_rows = 8`, `deflation_row_score = "rho"`. The strength
+  rule with the score replaced by raw ρ (one O(N_c) kernel instead of the
+  all-pairs strength kernel); ranking, factor, fallback and adjoint are
+  shared, so the comparison with strength top-8 is like for like.
+
+**Checks**
+- `tests/test_deflation.py`, 25 tests pass: dense-solve accuracy, GPU pivots =
+  float64 reference (same rows, same order), L Lᵀ = A_SS, pivot bound, top-8 ρ
+  rows = float64 top-8, graph capture, adjoint vs dense with and without
+  factor reuse. In the test scene the box's 4 corner contacts give 3 normal
+  pivots (τ = 10; the scene's contact compliance makes ρ ≈ 15).
+- Wheeled baselines, 397 sampled systems: the engine's pivot count always
+  equals the float64 reference. Where the rows differ (13–37% of systems on
+  flat ground and stairs) every differing pick has ρ within 0.015% of the
+  maximum: left/right near-ties broken differently in float32.
+
+**Wheeled baselines** (dt 0.02, 2 s, `examples/conf/engine/ostrich.yaml`,
+Jacobi on diag(A_F), PCR cap 26). PCR iterations median/p90, share at cap,
+singular-factor fallbacks. Data: `data/baselines/wheeled_dpcr8_schur/`
+(strength), `wheeled_dpcr8rho_schur/` (ρ top-8), `wheeled_dpcr_rho_schur/`
+(pivoted). All runs: no NaN, same distances, stairs climbed.
+
+| scene | strength top-8 | ρ top-8 | ρ pivoted, τ 1e2 (pivots med/max) |
+|---|---|---|---|
+| helhest flat | 2/5, 0%, 0 | 3/5, 0%, 0 | 4/7, 0%, 0 (8/8) |
+| helhest surface | 2/2, 0%, 0 | 2/2, 0%, 0 | 3/6, 0%, 0 (1/6) |
+| helhest stairs | 2/6, 0%, 0 | 1/4, 0%, 0 | 3/7, 0%, 0 (3/8) |
+| taros6 flat | 3/10, 0%, 0 | 4/9, 0%, 0 | 7/12, 0%, 0 (3/16) |
+| taros6 surface | 2/2, 0%, 0 | 2/2, 0%, 0 | 3/5, 0%, 0 (1/6) |
+| taros6 stairs | 3/9, 1%, 0 | 2/8, 0%, 0 | 4/10, 0%, 0 (5/16) |
+| jackal flat | 6/7, 0%, 0 | 5/8, 0%, 5 | 6/13, 1%, 0 (8/9) |
+| jackal surface | 2/3, 1%, 0 | 2/2, 1%, 0 | 4/7, 0%, 0 (2/7) |
+| jackal stairs | 5/19, 6%, 4 | 3/8, 4%, 6 | 4/10, 3%, 0 (5/9) |
+
+On TAROS flat and stairs the pivot budget of 16 was full in ~28% of systems.
+
+**Terrain scene** (`engine_dpcr.py`, Helhest on the mesh, contact compliance
+1e-4, RTX 3090, W = 1; timings from single runs and noisy across runs, e.g.
+DPCR + 8 strength rows 5.5 vs 9.0 ms per step; iteration counts are
+reliable):
+
+| variant | PCR med | at cap | setup ms / Newton it. | ms / step |
+|---|---|---|---|---|
+| Jacobi PCR | 16 | 92% | 0.005 | 8.8 |
+| DPCR + 8 strength rows | 5 | 2.3% | 0.059 | 5.5 |
+| DPCR + 8 ρ rows | 5 | 1.0% | 0.052 | 4.9 |
+| DPCR, ρ-pivoted (τ 1e2, ≤ 16) | 11 | 21% | 0.163 | 11.2 |
+
+τ sweep for the pivoted engine (budget 8): τ 1e2 → 10 iterations, τ 10 → 7,
+τ 1 → 6; setup ≈ 8 µs per pivot round (0.10 ms at budget 8, 0.17 ms at 16).
+
+**Findings**
+- **ρ is at least as good a score as strength**, and cheaper: equal or fewer
+  iterations on most scenes, clearly better on the hard ones (Jackal stairs
+  p90 19 → 8, terrain cap hits 2.3% → 1.0%).
+- **Ignoring redundancy costs robustness, not iterations.** ρ top-8 has the
+  most singular-factor fallbacks (11 on Jackal vs 4 for strength): picking
+  near-identical rows (both edge points of a tyre) makes A_SS singular in
+  float32. The pivoted rule has none by construction.
+- **Pivoted at τ = 1e2 picks too few rows** (median 1–5) and needs more
+  iterations than either top-8 rule; on the terrain scene's higher contact
+  compliance few rows pass τ at all. More stiff rows, even redundant ones,
+  reduce iterations more than strictly non-redundant ones. A fixed τ is
+  scene-dependent because ρ scales with 1/c.
+- **Setup is dominated by the factorization**, not the score (0.052 vs
+  0.059 ms); the pivoted rule adds its sequential rounds on top.
+
+**Next steps suggested by this**
+- Fixed-count pivoting: rank by ρ, but skip a candidate whose Schur pivot
+  is below (1+τ)c, i.e. pivoted Cholesky with k = 8 instead of a threshold.
+  This keeps the no-fallback guarantee and fills all 8 slots.
+- Fewer pivot rounds: stop once a round finds nothing (`capture_while`), or
+  pick several non-coupled pivots per round (rows on different wheels).
+- Choose τ relative to the iteration budget or target condition number
+  (κ ≲ λ_max(1+τ)) instead of a fixed 1e2.

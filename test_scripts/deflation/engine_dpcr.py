@@ -8,6 +8,9 @@ OstrichEngineConfig), on the scenes of engine_scenes.py. Variants:
                                 applied as a dense matrix or by triangular solves with the
                                 Cholesky factor (linear.deflation_einv)
     DPCR + 8 rows, ...          also the 8 contact rows with the largest strength of connection
+    DPCR + 8 rho rows, ...      the 8 contact rows with the largest raw rho = (A_rr - c_r)/c_r
+    DPCR with rho-pivoted       joint/control rows, then contact rows by the rho-pivoted
+      Cholesky                  Cholesky (linear.deflation="rho_pivoted", tau 1e2, <= 16 rows)
 
 A triangular variant is reported as None where its tile kernel does not fit (marv, k = 312).
 
@@ -57,6 +60,9 @@ VARIANTS = {
                                                   deflation_einv="explicit"),
     "DPCR + 8 rows, triangular": LinearSolverConfig(deflation="joint_control", deflation_strength_rows=8,
                                                     deflation_einv="triangular"),
+    "DPCR + 8 rho rows, triangular": LinearSolverConfig(deflation="joint_control", deflation_strength_rows=8,
+                                                        deflation_row_score="rho", deflation_einv="triangular"),
+    "DPCR with rho-pivoted Cholesky": LinearSolverConfig(deflation="rho_pivoted", deflation_einv="triangular"),
 }
 TIGHT = dict(nr=NewtonRaphsonConfig(max_iters=20), tight_linear=dict(max_iters=200, tol=1e-8, atol=1e-8))
 HELD_OUT = 0.2                     # drop the first 20% of steps (landing), as the study's held-out split

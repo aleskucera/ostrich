@@ -138,10 +138,21 @@ class LinearSolverConfig:
     regularization: float = 1e-6
     # Deflated PCR (DPCR): solve the joint + control rows exactly (Cholesky of
     # A_SS) and run PCR on the Schur complement of the remaining rows.
-    deflation: str = "none"  # "none" | "joint_control"
-    # Contact rows added to the exactly solved set, picked per system by the
-    # AMG strength of connection max_{j!=r} |A_rj| / sqrt(A_rr A_jj).
+    # "rho_pivoted" = DPCR with rho-pivoted Cholesky: after the joint + control
+    # rows, contact rows are added by a pivoted Cholesky that picks the row with
+    # the largest Schur-updated stiffness ratio rho_i = (d_i - c_i) / c_i
+    # (d = diagonal of the current Schur complement, c = C + regularization)
+    # while max rho >= deflation_rho_tau, at most deflation_max_pivots rows.
+    deflation: str = "none"  # "none" | "joint_control" | "rho_pivoted"
+    # Contact rows added to the exactly solved set: the top rows per system by
+    # deflation_row_score, "strength" = AMG strength of connection
+    # max_{j!=r} |A_rj| / sqrt(A_rr A_jj), or "rho" = raw stiffness ratio
+    # (A_rr - c_r) / c_r with c = C + regularization (no pivoting).
     deflation_strength_rows: int = 0
+    deflation_row_score: str = "strength"  # "strength" | "rho"
+    # deflation="rho_pivoted": pivot budget and stopping threshold.
+    deflation_max_pivots: int = 16
+    deflation_rho_tau: float = 1e2
     # Jacobi diagonal under deflation: "schur" = diag(A_F), "full" = diag(A).
     deflation_jacobi: str = "schur"
     # How E⁻¹ = A_SS⁻¹ is applied: "triangular" (solves with the Cholesky factor),
@@ -164,11 +175,24 @@ class LinearSolverConfig:
                 "linear.preconditioner_type must be 'jacobi' | 'per_body_pair', "
                 f"got {self.preconditioner_type!r}"
             )
-        if self.deflation not in ("none", "joint_control"):
+        if self.deflation not in ("none", "joint_control", "rho_pivoted"):
             raise ValueError(
-                "linear.deflation must be 'none' | 'joint_control', "
+                "linear.deflation must be 'none' | 'joint_control' | 'rho_pivoted', "
                 f"got {self.deflation!r}"
             )
+        if self.deflation_row_score not in ("strength", "rho"):
+            raise ValueError(
+                "linear.deflation_row_score must be 'strength' | 'rho', "
+                f"got {self.deflation_row_score!r}"
+            )
+        if self.deflation == "rho_pivoted" and self.deflation_strength_rows != 0:
+            raise ValueError("linear.deflation_strength_rows must be 0 with deflation='rho_pivoted'")
+        if self.deflation_max_pivots < 0:
+            raise ValueError(
+                f"linear.deflation_max_pivots must be >= 0, got {self.deflation_max_pivots}"
+            )
+        if self.deflation_rho_tau <= 0:
+            raise ValueError(f"linear.deflation_rho_tau must be > 0, got {self.deflation_rho_tau}")
         if self.deflation_strength_rows < 0:
             raise ValueError(
                 "linear.deflation_strength_rows must be >= 0, "
@@ -186,6 +210,13 @@ class LinearSolverConfig:
             )
         if self.deflation != "none" and self.preconditioner_type != "jacobi":
             raise ValueError("linear.deflation requires linear.preconditioner_type='jacobi'")
+
+    @property
+    def deflation_extra_rows(self) -> int:
+        """Slots of S after the joint + control rows: strength rows or the pivot budget."""
+        if self.deflation == "rho_pivoted":
+            return self.deflation_max_pivots
+        return self.deflation_strength_rows
 
     @classmethod
     def coerce(cls, obj):

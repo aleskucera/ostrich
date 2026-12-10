@@ -183,8 +183,12 @@ class OstrichEngineBase(SolverBase):
                 self,
                 num_fixed_rows=self.dims.offset_n,
                 strength_rows=self.config.linear.deflation_strength_rows,
+                row_score=self.config.linear.deflation_row_score,
                 regularization=self.config.linear.regularization,
                 einv_mode=self.config.linear.deflation_einv,
+                max_pivots=(self.config.linear.deflation_max_pivots
+                            if self.config.linear.deflation == "rho_pivoted" else 0),
+                rho_tau=self.config.linear.deflation_rho_tau,
             )
             self.preconditioner = DeflationPreconditioner(
                 self,

@@ -87,12 +87,19 @@ def example_config(robot):
 
 def engine_config(args):
     """examples/conf/engine/ostrich.yaml, for every robot; with --deflation-jacobi the
-    linear solver is DPCR on the joint/control rows + --deflation-strength-rows rows."""
+    linear solver is DPCR on the joint/control rows + --deflation-strength-rows rows, or
+    with --rho-pivoted DPCR with rho-pivoted Cholesky (up to --max-pivots rows, --rho-tau)."""
     cfg = OmegaConf.load(CONF_DIR / "engine/ostrich.yaml")
     if args.deflation_jacobi is not None:
-        cfg.linear.deflation = "joint_control"
-        cfg.linear.deflation_strength_rows = args.deflation_strength_rows
         cfg.linear.deflation_jacobi = args.deflation_jacobi
+        if args.rho_pivoted:
+            cfg.linear.deflation = "rho_pivoted"
+            cfg.linear.deflation_max_pivots = args.max_pivots
+            cfg.linear.deflation_rho_tau = args.rho_tau
+        else:
+            cfg.linear.deflation = "joint_control"
+            cfg.linear.deflation_strength_rows = args.deflation_strength_rows
+            cfg.linear.deflation_row_score = args.row_score
     if args.fbsoc:  # needs the ostrich of feat/stiffness-form first on PYTHONPATH
         cfg.nr.friction_model = "fbsoc"
         cfg.linear.solver = "gmres"
@@ -210,7 +217,7 @@ class WheeledCapture(SystemCapture):
             rec["P_inv_diag"] = preconditioner._P_inv_diag.numpy()
             if self.engine.deflation is not None:
                 dfl = self.engine.deflation
-                rec["deflation_rows"] = dfl.rows.numpy()  # S: joint/control rows, then the strength rows
+                rec["deflation_rows"] = dfl.rows.numpy()  # S: joint/control rows, then the strength rows / pivots
                 # 1 if the factor with the strength rows failed and S fell back to the
                 # joint/control rows (hotfix of to_do.md item 4); with one world this is per system
                 rec["strength_fallback"] = int(dfl.any_failure.numpy()[0]) if dfl.strength_rows > 0 else 0
@@ -347,6 +354,7 @@ def run_one(robot, map_name, args):
         stairs=ROBOTS[robot]["stairs"] if map_name == "stairs" else None,
         friction=float(ex_cfg.friction_coeff), k_p=float(ex_cfg.control.k_p), k_d=float(ex_cfg.control.k_d),
         pcr_cap=int(eng_cfg.linear.max_iters), engine_config=OmegaConf.to_yaml(eng_yaml), git=git_describe(),
+        max_pivots=args.max_pivots if args.rho_pivoted else 0,
         ostrich_src=str(pathlib.Path(ostrich.__file__).parent),
     )
     data["meta"] = np.array([meta], dtype=object)
@@ -370,6 +378,10 @@ def summarize(data, meta, out):
     rel = np.sqrt(data["pcr_r_sq"][:, 0] / np.maximum(data["pcr_b_sq"][:, 0], 1e-30))
     extra = (f"  strength fallbacks {int(data['strength_fallback'].sum())}"
              f"  factor failures {int(data['factor_failure'].any(axis=-1).sum())}") if "strength_fallback" in data else ""
+    if "deflation_rows" in data and meta["max_pivots"]:
+        n_piv = (data["deflation_rows"][:, 0, meta["offset_n"]:] >= 0).sum(axis=1)
+        extra += (f"  pivots med {np.median(n_piv):.0f} max {n_piv.max()} "
+                  f"(budget {meta['max_pivots']}, full {np.mean(n_piv >= meta['max_pivots']):.0%})")
     print(f"         PCR rel. residual med {np.median(rel):.1e} p90 {np.percentile(rel, 90):.1e}{extra}")
     if meta["stairs"]:
         # chassis yaw stays ~0 when driving straight, so wheel x = chassis x + body-frame offset
@@ -394,6 +406,12 @@ def main():
                     help="use DPCR (Z = joint/control rows + strength rows) with Jacobi on "
                          "diag(A_F) (schur) or diag(A) (full); default: plain Jacobi PCR")
     ap.add_argument("--deflation-strength-rows", type=int, default=8)
+    ap.add_argument("--row-score", choices=["strength", "rho"], default="strength",
+                    help="with --deflation-jacobi: score of the top-k rows (strength of connection or raw rho)")
+    ap.add_argument("--rho-pivoted", action="store_true",
+                    help="with --deflation-jacobi: DPCR with rho-pivoted Cholesky instead of strength rows")
+    ap.add_argument("--max-pivots", type=int, default=16)
+    ap.add_argument("--rho-tau", type=float, default=1e2)
     ap.add_argument("--fbsoc", action="store_true",
                     help="nr.friction_model=fbsoc + linear.solver=gmres (run with the feat/stiffness-form "
                          "src first on PYTHONPATH); pcr_* then hold the GMRES outcome")
