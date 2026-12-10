@@ -742,3 +742,63 @@ Findings:
 - Limits: one chain topology, one control gain, single runs, FD at
   float32 resolution (a few %). No contacts, so this shows the joint part
   of the claim only.
+
+## Ostrich itself: GMRES on a non-symmetric A (branch `feat/stiffness-form`)
+
+Found 2026-12-10 in the ostrich remote. Code read, and run on the wheeled
+baselines (below). Not merged into `main`.
+
+**Where.** Branch `feat/stiffness-form` (Ales Kučera), head **3ab6a16**
+(2026-12-09), 21 commits ahead of `main`. Relevant commits: 7d4a7e6 (first
+GMRES solve, Warp GMRES), b6977d0 (graph-capturable GMRES), 80ae174
+(convergence stop in a nested `capture_while`), 39a1469 (`gmres_fused`, one
+launch per solve), 58ebad9 (keeps only the fbsoc friction model; the
+"stiffness form" solve that names the branch was dropped, archived under the
+tag `archive/stiffness-form-experiments`). Files: `src/ostrich/optim/fbsoc.py`,
+`optim/capturable_gmres.py`, `optim/gmres_fused.py`.
+
+**What.**
+- `nr.friction_model = "fbsoc"`: Fischer–Burmeister on the second-order cone.
+  The normal and two friction rows of a contact are one 3-vector equation
+  (De Saxcé's modified velocity, Jordan-algebra square and root) with its
+  exact Newton derivative, instead of the default `"w"` model that freezes
+  the friction weight within an iteration.
+- The Newton matrix stays in compliance (Schur) form but is **not
+  symmetric**: on non-contact rows (A x)_c = J_c M⁻¹ Jᵀ x + C_c x_c, as
+  before; on the three rows of contact k,
+  (A x)_rows = G_k (J M⁻¹ Jᵀ x)_rows + E_k x_rows / dt, with dense 3×3 blocks
+  G_k, E_k (`fbsoc.py: schur_row`); plus reg·x on every row.
+- `linear.solver = "gmres" | "gmres_fused"` (required with fbsoc, and only
+  with it): one cycle of GMRES(m), m = `linear.max_iters`, x0 = 0, right
+  Jacobi preconditioning, classical Gram–Schmidt applied twice, Givens on one
+  thread; stops at |r| ≤ max(tol|b|, atol). `gmres` supports one world only.
+  The branch also adds `pcr_fused` (PCR in one launch, one block per world).
+- Limits: isotropic Coulomb friction, `relaxation.friction = cone`,
+  complementarity contacts; no gradients (`step_backward` raises); no batched
+  line search.
+
+**Run on the wheeled baselines (2026-12-10).** Same scenes and engine yaml as
+`data/baselines/wheeled/` with only friction model and solver switched;
+`test_scripts/deflation/dump_wheeled_systems.py --fbsoc`, with the branch's
+`src` (git archive of 3ab6a16) first on PYTHONPATH. Systems in
+`data/baselines/wheeled_fbsoc_gmres/` (adds G3, E3; `pcr_*` hold the GMRES
+outcome; offline ‖b − Ax‖/‖b‖ matches the logged estimate).
+- Bug: a contact between two static shapes (the surface mesh rim touching the
+  ground plane) has k_n = 0, so ρ = 1/(dt k_n) = ∞ and fbsoc writes NaN into
+  G, E and the rhs. The script drops static–static pairs in `--fbsoc` mode.
+- 5–63% of the solves have |b| < atol = 1e-3 and stop at 0 iterations.
+- Taros stalls: relative residual median 0.12–0.70 at the cap 26 on all three
+  maps (84% at cap on stairs). Helhest and Jackal mostly reach ~1e-3.
+- Newton still runs all 16 iterations, as with the default model.
+
+**Consequence for deflation.** Unit-vector deflation is block elimination,
+valid for any A with A_SS nonsingular; only the Krylov method on the Schur
+complement changes (PCR → GMRES, since S is non-symmetric). Since fbsoc only
+rewrites contact rows, **S = joint/control keeps A_SS = J_S M⁻¹ J_Sᵀ + C_S
+SPD, so the Cholesky factor carries over unchanged**; only A_FS ≠ A_SFᵀ,
+which enter as products. Contact strength rows would make A_SS non-symmetric
+(LU, pivoting) and should be added as whole contacts (the 3×3 G/E coupling),
+with a symmetrised strength measure. The SPD theory (A-norm, κ_eff,
+Proposition 1) does not carry over; see deflated GMRES (Erhel, Burrage &
+Pohl 1996; Gaul, Gutknecht, Liesen & Nabben 2013). Not yet tested: offline
+joint/control elimination + GMRES on the stored fbsoc taros systems.
