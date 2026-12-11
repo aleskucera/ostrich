@@ -896,3 +896,139 @@ reliable):
   pick several non-coupled pivots per round (rows on different wheels).
 - Choose τ relative to the iteration budget or target condition number
   (κ ≲ λ_max(1+τ)) instead of a fixed 1e2.
+
+## Idea: learned coarse vectors Z₂ from a GNN (2026-12-11)
+
+Not implemented, not tested. Notes from a discussion of where ML could fit
+into DPCR with ρ-pivoted Cholesky and wheel vectors (§4 `sec:z-rho`,
+`sec:z-wheel`). Wheel vectors themselves exist only in the offline float64
+experiments so far; `deflation.py` has only unit-vector row deflation.
+
+**Motivation: wheel vectors rely on tyre-specific assumptions**
+- They assume that the stiff rows on one body push in nearly the same
+  direction (one contact patch). A spike hitting the chassis while it also
+  touches the ground gives one body with very different normals; their sum
+  is not a physical total force and not a stiff eigenvector.
+- Summing friction rows assumes a shared tangent frame. Isotropic contacts
+  get t1, t2 from `orthogonal_basis(n)` (`friction_constraint.py`), i.e.
+  from each contact's own normal; only wheels with `axis_local` share t1
+  along the wheel axis. Not checked: whether `orthogonal_basis` switches
+  branch, which would rotate the frames of nearly parallel normals.
+- When the robot flips or rests on its chassis, the wheels are unloaded,
+  their rows drop out of Z, and all stiffness sits on the chassis.
+- A deterministic generalisation to try first: **contact-patch vectors**,
+  grouped by body pair and normal cluster (angle threshold), with the
+  friction rows of each group in one shared tangent frame. For a tyre this
+  reduces to the wheel vector. `pair_aggregate` in `warm_start.py` already
+  groups by body pair.
+
+**Structure: Z = [Z₁ | Z₂]**
+- Z₁ = deterministic unit vectors: joint/control rows, then ρ-pivots.
+  Unit vectors line up with rows, so deflating with Z₁ is the same as
+  eliminating S (A_F is a smaller matrix in the original rows).
+- Z₂ = k learned, non-unit columns (wheel vectors are already a Z₂ with
+  0/1 entries). They remove k directions but do not shrink the matrix:
+  the rows stay and P̃ projects the directions out in every PCR iteration.
+  Effective dimension n − k₁ − k₂ either way.
+- Only the part of Z₂ on free rows matters (its part on S is already in
+  span Z₁), so it is zeroed. AZ₂ costs one sparse product A·z per column.
+- **One merged factor.** Block Cholesky of ZᵀAZ has the factor of A_SS as
+  its leading block and chol(Z₂ᵀA_F Z₂) as its trailing block. A column of
+  Z₂ is added with the same step as a ρ-pivot (`_pivot_column_kernel`,
+  with A z in place of A[:, p]), so S rows first, then Z₂.
+- Fixed k for CUDA-graph capture; a rejected or unused column gets an
+  identity entry in E, as the empty slots of `RowDeflation` do now.
+- Size: about 18 joint/control + 16 pivots + 12 = 46. Check that the
+  `triangular` E⁻¹ mode (`_tile_solve`) supports that k.
+
+**Safety: a bad prediction costs time, not correctness**
+- Interlacing: an extra deflation column cannot raise λ_max or lower
+  λ_min, so the ρ-pivot floor λ_min ≥ 1/(1+τ) survives.
+- Pivot test on each Z₂ column: accept only if zᵀA_F z ≥ (1+τ)·zᵀCz. A
+  redundant column (nearly in span Z₁ or a duplicate) is rejected, so E
+  stays well conditioned. zᵀA_F z ≥ Σ c_r > 0 always, so no singular E.
+- Division of labour, κ ≲ λ_max·(1+τ): pivoting controls (1+τ) (soft,
+  redundant modes, one column per redundant row), Z₂ controls λ_max
+  (stiff in-phase modes spread over several rows, load transfer between
+  patches).
+
+**What ML can and cannot do**
+- It does not make the solver more robust in unusual scenes: a rollover is
+  out of distribution for a network trained on driving, and the safety net
+  then reduces it to the deterministic result. Robustness must come from
+  the deterministic part.
+- It cannot fix pivot-budget saturation (TAROS filled the budget of 16 in
+  ~28% of systems): each soft mode needs its own dimension, and a ρ-pivot
+  already spends one column per redundant row.
+- It can replace the hand-made grouping rule (wheel / contact patch) with
+  learned coarse vectors that capture the stiff collective modes of
+  whatever is touching. This is the learned-AMG-prolongation idea
+  (Greenfeld et al. 2019, Luz et al. 2020; citations from memory, not
+  verified) applied to Z₂.
+
+**Network**
+- Small message-passing GNN on the bipartite row–body graph (rows connect
+  to the bodies they act on). A row→body→row message mirrors one
+  J M̃⁻¹ Jᵀ product; the full row graph of A would have N² edges for N
+  contacts on one body. 2–3 rounds, hidden size 32–64.
+- Inputs, all dimensionless and computed after Z₁: row node: ρ_r^S, in-S
+  flag, row type (normal / t1 / t2 / joint), c_r relative to the diagonal;
+  row–body edge: Jacobian block scaled by √(diag M̃⁻¹), orientation-free
+  (body frame or dot products); optional same-body row–row edge: n_i·n_j,
+  s_ij. No scene state (pose, heightmap): A already encodes it, and scene
+  inputs would tie the network to one robot.
+- Output: weights w_r ∈ ℝᵏ per free row, Z₂[r, j] = w_rj, with each
+  column's support restricted to one body or cluster (softmax / top-1 over
+  slots) so A·z stays cheap. Alternative: edge affinities + deterministic
+  clustering (easier to inspect, not differentiable).
+- Baseline: per-row MLP on hand-made neighbour features (a GNN with zero
+  rounds). If it matches the GNN, message passing is not needed.
+
+**Training: self-supervised, loss invariant to span(Z₂)**
+- Main loss: subspace capture ‖(I − Π_Z₂)V‖², V = outlier eigenvectors of
+  the scaled operator after Z₁ (mostly λ > 1.5, plus soft modes left by a
+  saturated budget), computed offline. Unaffected by sign/rotation
+  ambiguity of eigenvectors in clusters.
+- Fine-tuning: λ_max of the deflated operator from a few differentiable
+  power iterations, or the PCR residual after K unrolled iterations.
+- L1 penalty on Z₂ for sparsity.
+- Data: `dump_wheeled_systems.py` plus stress scenes (chassis on an
+  obstacle, spike hits, rollover, a wheel in the air), all Newton
+  iterations, not only converged ones. Hold out a robot or scene type.
+
+**Cost**
+- Arithmetic is negligible (a few MFLOP per world); launches dominate. A
+  pivot round of 3 small kernels costs ≈ 8 µs. Estimate: ~8 unfused kernels
+  ≈ 20–40 µs; one fused kernel (one block per world, ~10k weights ≈ 40 KB
+  in shared memory) ≈ 5–10 µs. Compare: deflation setup 0.05 ms, ρ-pivoted
+  at budget 16 0.17 ms.
+- Rough budget from the terrain table (W = 1, noisy single runs): 16 → 5
+  PCR iterations saved ≈ 3.9 ms per step, i.e. ≈ 0.35 ms per PCR iteration
+  per step, ≈ 35–70 µs per PCR iteration per linear solve if a step has
+  5–10 Newton iterations (not measured). Measure before deciding.
+- Extra cost of Z₂ itself: k products A·z and k factor rows in setup; a
+  larger E solve in every PCR iteration.
+
+**When to rerun it (from the code)**
+- Allocated n is fixed. The active rows are fixed within a time step:
+  collision detection runs before `engine.step`, contact rows are active
+  up to `contact_count`, joint rows by joint type, control rows always;
+  inactive rows are skipped by the kernels. They change between steps.
+- What changes between Newton iterations is which rows are stiff: the
+  Fischer–Burmeister linearisation scales J by ∂φ/∂gap and sets
+  c = (∂φ/∂λ + compliance)/dt², so a row that flips between pushing and
+  separating (or stick and slip) flips between ρ ≫ 1 and ρ ≪ 1.
+- So the graph can be built once per step; features update every Newton
+  iteration; Z₂ is recomputed when the stiff pattern (ρ > 1) changes. A
+  stale Z₂ only costs iterations. In `CONTACT_EQUALITY` mode the stiff
+  pattern is fixed within a step, so S and Z₂ could be reused across
+  Newton iterations.
+
+**Order of work suggested**
+1. Stress scenes and a max ρ^S-at-stop diagnostic (≤ τ means the
+   λ_min floor holds; > τ means the budget saturated). This shows whether
+   the problem in rough scenes is budget saturation, which ML does not fix.
+2. Contact-patch vectors as the deterministic Z₂ baseline.
+3. Oracle Z₂ = the outlier eigenvectors, same column count: the ceiling
+   for any learned Z₂.
+4. The GNN, only if the gap between 2 and 3 is large in the stress scenes.
