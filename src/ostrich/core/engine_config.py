@@ -134,6 +134,14 @@ class LinearSolverConfig:
     max_iters: int = 16
     tol: float = 1e-5
     atol: float = 1e-5
+    # "pcr" = (deflated) PCR; "cholesky" = direct dense Cholesky of the active rows of A,
+    # plus cholesky_refine_steps steps of iterative refinement (a baseline for DPCR;
+    # max_iters, tol, atol and the preconditioner are then unused).
+    solver: str = "pcr"  # "pcr" | "cholesky"
+    cholesky_refine_steps: int = 1
+    # Precision of the Cholesky factor and substitutions. float32 hits non-positive pivots
+    # on the wheeled-robot systems (cond(D A D) up to 3e7, D = diag(A)^-1/2).
+    cholesky_precision: str = "float64"  # "float32" | "float64"
     preconditioner_type: str = "jacobi"  # "jacobi" | "per_body_pair"
     regularization: float = 1e-6
     # Deflated PCR (DPCR): solve the joint + control rows exactly (Cholesky of
@@ -179,6 +187,19 @@ class LinearSolverConfig:
             raise ValueError(
                 "linear.deflation must be 'none' | 'joint_control' | 'rho_pivoted', "
                 f"got {self.deflation!r}"
+            )
+        if self.solver not in ("pcr", "cholesky"):
+            raise ValueError(f"linear.solver must be 'pcr' | 'cholesky', got {self.solver!r}")
+        if self.solver == "cholesky" and self.deflation != "none":
+            raise ValueError("linear.solver='cholesky' needs linear.deflation='none'")
+        if self.cholesky_precision not in ("float32", "float64"):
+            raise ValueError(
+                "linear.cholesky_precision must be 'float32' | 'float64', "
+                f"got {self.cholesky_precision!r}"
+            )
+        if self.cholesky_refine_steps < 0:
+            raise ValueError(
+                f"linear.cholesky_refine_steps must be >= 0, got {self.cholesky_refine_steps}"
             )
         if self.deflation_row_score not in ("strength", "rho"):
             raise ValueError(

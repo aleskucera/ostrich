@@ -219,3 +219,63 @@ Things to keep in mind:
 - Even without a tree, the curves decide the default k and whether
   "more stiff rows help" saturates.
 - Record results in `research_findings.md`.
+
+## 7. Time the direct Cholesky baseline on all 9 wheeled scenes
+
+The baseline DPCR has to beat: solve the whole A by Cholesky, no Krylov
+iterations. Implemented 2026-12-13 (on top of a31950c, uncommitted at the
+time of writing):
+- `linear.solver = "cholesky"` (`src/ostrich/optim/direct_cholesky.py`):
+  active rows moved to the front per world, dense active block assembled
+  (identity on the padding), blocked Cholesky in B x B tiles from global
+  memory over the world's active blocks only, blocked forward/back
+  substitution, `cholesky_refine_steps` (default 1) of iterative refinement.
+  The factor runs in the preconditioner phase. Graph capturable; also used
+  by the adjoint. Tests: `tests/test_cholesky_solver.py` (16 pass).
+- `cholesky_precision` defaults to **float64**: float32 Cholesky of the
+  whole A breaks down on the wheeled systems (Jackal stairs: cond(A) 1.8e11,
+  cond(D A D) 3e7 > 1/eps; LAPACK spotrf fails too, with or without Jacobi
+  scaling). The exact solution rounded to float32 is fine (rel. residual
+  1.7e-4), so only the factorization needs float64. DPCR avoids this
+  because it factors only A_SS.
+- Float64 entries are assembled from the float32 J, M⁻¹, C. Block size:
+  the kernels ask for ~6 B x B tiles of shared memory (Warp only warns and
+  returns garbage if that does not fit), so B = 40 for float64, 64 for
+  float32 on an RTX 3090.
+- Accuracy on Jackal stairs (0.6 s, 60 sampled systems, vs float64 solve):
+  rel. error median 1.9e-3 with 0 refinement steps, 2.1e-5 with 1.
+
+**To run:** `PYTHONPATH=. .venv/bin/python test_scripts/deflation/time_wheeled.py`
+(all 9 scenes, 6 variants: Jacobi PCR, DPCR + 8 strength rows, DPCR + 8 ρ
+rows, ρ-pivoted, Cholesky refine 0 / 1). Results are merged per scene into
+`data/baselines/wheeled_timing.json`; `--robot` / `--map` run a subset.
+Takes ~30–35 min (2 min flat, 4–5 min surface, 3 min stairs per robot), so
+run it in the background.
+
+**Done so far** (cancelled run, 4 of 9 scenes; ms per step, CUDA graph,
+RTX 3090, W = 1; Newton iterations per step in brackets; factor = setup
+per Newton iteration):
+
+| scene | Jacobi PCR | DPCR + 8 strength | DPCR + 8 ρ | ρ-pivoted | Cholesky r0 | Cholesky r1 (factor) |
+|---|---|---|---|---|---|---|
+| helhest flat | **4.4** (16) | 5.7 | 5.4 | 8.5 | 5.7 (14.9) | 6.6 (0.18 ms) |
+| helhest surface | 16.2 | 14.4 | **14.2** | 17.6 | 24.7 | 26.2 (0.61 ms) |
+| helhest stairs | 8.6 | 6.5 | **5.7** | 9.0 | 9.7 | 12.3 (0.39 ms) |
+| jackal stairs | 12.3 (15.6) | 6.5 | **5.7** | 8.0 | 9.1 | 10.8 (0.33 ms) |
+
+So far DPCR + 8 ρ rows beats the float64 Cholesky on every scene; the
+Cholesky factor (0.18–0.61 ms per Newton iteration, fp64 at 1/64 rate on
+the 3090) costs more than DPCR's setup + solve, and exact solves save only
+~1–2 Newton iterations per step. Missing: helhest is done; taros6 (the
+largest systems, up to 258 active rows) and jackal flat / surface are not.
+
+**Speed up the harness before rerunning** (most of the 30 min is not the
+measurement; the eager rollouts dominate):
+- one rollout per variant shared by `forward_budget` and `forward_time`
+  (each does its own 100-step eager rollout today);
+- build the model once per scene and reuse it across variants;
+- fewer timed states / replays (e.g. 3 states, 50 replays).
+
+**Also worth checking:** a GPU with full-rate fp64 (A100/H100) changes the
+Cholesky numbers a lot; float32 factor + float64 refinement does not work
+here (ε₃₂ · cond > 1).

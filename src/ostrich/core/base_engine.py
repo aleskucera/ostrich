@@ -4,7 +4,10 @@ import numpy as np
 import warp as wp
 from ostrich.collision import build_reducer
 from ostrich.collision.warm_start import ContactWarmStarter
+from ostrich.optim import CholeskyPreconditioner
 from ostrich.optim import DeflatedPCRSolver
+from ostrich.optim import DirectCholesky
+from ostrich.optim import DirectCholeskySolver
 from ostrich.optim import DeflationPreconditioner
 from ostrich.optim import JacobiPreconditioner
 from ostrich.optim import PCRSolver
@@ -199,6 +202,21 @@ class OstrichEngineBase(SolverBase):
             self.cr_solver = DeflatedPCRSolver(
                 self.A_op,
                 self.deflation,
+                max_iters=self.config.linear.max_iters,
+                batch_dim=self.dims.num_worlds,
+                vec_dim=self.dims.N_c,
+                device=self.device,
+            )
+
+        self.direct = None
+        if self.config.linear.solver == "cholesky":
+            self.direct = DirectCholesky(self, regularization=self.config.linear.regularization,
+                                         precision=self.config.linear.cholesky_precision)
+            self.preconditioner = CholeskyPreconditioner(self, self.config.linear.regularization, self.direct)
+            self.cr_solver = DirectCholeskySolver(
+                self.A_op,
+                self.direct,
+                refine_steps=self.config.linear.cholesky_refine_steps,
                 max_iters=self.config.linear.max_iters,
                 batch_dim=self.dims.num_worlds,
                 vec_dim=self.dims.N_c,

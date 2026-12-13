@@ -100,6 +100,10 @@ def engine_config(args):
             cfg.linear.deflation = "joint_control"
             cfg.linear.deflation_strength_rows = args.deflation_strength_rows
             cfg.linear.deflation_row_score = args.row_score
+    if args.cholesky:
+        cfg.linear.solver = "cholesky"
+        cfg.linear.cholesky_refine_steps = args.cholesky_refine
+        cfg.linear.cholesky_precision = args.cholesky_precision
     if args.fbsoc:  # needs the ostrich of feat/stiffness-form first on PYTHONPATH
         cfg.nr.friction_model = "fbsoc"
         cfg.linear.solver = "gmres"
@@ -222,6 +226,8 @@ class WheeledCapture(SystemCapture):
                 # joint/control rows (hotfix of to_do.md item 4); with one world this is per system
                 rec["strength_fallback"] = int(dfl.any_failure.numpy()[0]) if dfl.strength_rows > 0 else 0
                 rec["factor_failure"] = dfl.factor_failure.numpy()  # of the factor finally used
+            if getattr(self.engine, "direct", None) is not None:  # linear.solver = "cholesky"
+                rec["factor_failure"] = self.engine.direct.factor_failure.numpy()
         return ret
 
     def stacked(self):
@@ -230,6 +236,8 @@ class WheeledCapture(SystemCapture):
         if "deflation_rows" in self.records[0]:
             keys += ["deflation_rows", "factor_failure"]
             out["strength_fallback"] = np.array([r["strength_fallback"] for r in self.records])
+        elif "factor_failure" in self.records[0]:
+            keys += ["factor_failure"]
         for k in keys:
             out[k] = np.stack([r[k] for r in self.records])
         out["pcr_iters"] = np.array([r["pcr_iters"] for r in self.records])
@@ -378,6 +386,8 @@ def summarize(data, meta, out):
     rel = np.sqrt(data["pcr_r_sq"][:, 0] / np.maximum(data["pcr_b_sq"][:, 0], 1e-30))
     extra = (f"  strength fallbacks {int(data['strength_fallback'].sum())}"
              f"  factor failures {int(data['factor_failure'].any(axis=-1).sum())}") if "strength_fallback" in data else ""
+    if "factor_failure" in data and "strength_fallback" not in data:
+        extra = f"  Cholesky factor failures {int(data['factor_failure'].any(axis=-1).sum())}"
     if "deflation_rows" in data and meta["max_pivots"]:
         n_piv = (data["deflation_rows"][:, 0, meta["offset_n"]:] >= 0).sum(axis=1)
         extra += (f"  pivots med {np.median(n_piv):.0f} max {n_piv.max()} "
@@ -412,6 +422,11 @@ def main():
                     help="with --deflation-jacobi: DPCR with rho-pivoted Cholesky instead of strength rows")
     ap.add_argument("--max-pivots", type=int, default=16)
     ap.add_argument("--rho-tau", type=float, default=1e2)
+    ap.add_argument("--cholesky", action="store_true",
+                    help="linear.solver=cholesky: direct Cholesky of the active rows + 1 refinement step; "
+                         "pcr_r_sq is then the residual before the refinement step")
+    ap.add_argument("--cholesky-refine", type=int, default=1)
+    ap.add_argument("--cholesky-precision", choices=["float32", "float64"], default="float64")
     ap.add_argument("--fbsoc", action="store_true",
                     help="nr.friction_model=fbsoc + linear.solver=gmres (run with the feat/stiffness-form "
                          "src first on PYTHONPATH); pcr_* then hold the GMRES outcome")

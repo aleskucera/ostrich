@@ -166,6 +166,24 @@ below are relative to `newton/_src/solvers/`.
   `enable_bilateral_preelimination` eliminates up to 8 loop-closure and mimic
   rows per articulation with a Schur complement, then PGS.
 
+**System matrix fixed within a time step (PADMM, checked 2026-12-13)**
+- Kamino is a GPU simulator (Warp, batched worlds). It does not change its
+  system matrix within a physics time step. Read in our vendored Newton,
+  `third_party/newton/newton/_src/solvers/kamino/_src/`:
+  - Limit detection and collision detection run once per step, before the
+    solve, and fix the active constraints (`solver_kamino_impl.py`,
+    `_update_limits`, `_update_constraint_info`).
+  - PADMM adds the proximal term D + (η+ρ)I and computes the Delassus matrix
+    once, before its iteration loop (`solvers/padmm/solver.py`, `solve` →
+    `_update_regularization`). Nothing in the loop changes it.
+  - Friction is coupled to the normal force only through the de Saxcé
+    correction, computed from the previous iterate's dual variables
+    (`_update_desaxce_correction`). It changes the right-hand side, not which
+    rows exist.
+- Unlike ostrich, where the friction rows are gated on λ_n from the previous
+  Newton iterate, so the active rows of A can change between Newton
+  iterations in one step.
+
 **What is not there**
 - No gradients: the solver guide lists Kamino and STEEL as not differentiable.
 - No deflation (no match for "deflat" in `newton/_src`), and no Krylov method
@@ -1010,19 +1028,29 @@ experiments so far; `deflation.py` has only unit-vector row deflation.
   larger E solve in every PCR iteration.
 
 **When to rerun it (from the code)**
-- Allocated n is fixed. The active rows are fixed within a time step:
-  collision detection runs before `engine.step`, contact rows are active
-  up to `contact_count`, joint rows by joint type, control rows always;
-  inactive rows are skipped by the kernels. They change between steps.
-- What changes between Newton iterations is which rows are stiff: the
+- Allocated n is fixed; inactive rows are skipped by the kernels. Joint,
+  control and contact-normal rows are fixed within a time step: collision
+  detection runs before `engine.step`, contact rows are active up to
+  `contact_count`, joint rows by joint type, control rows always. They
+  change between steps.
+- Friction rows are not fixed within a time step. A contact's two friction
+  rows are active only if μ·λ_n from the previous Newton iterate exceeds
+  `relaxation.friction_load_gate` (default 1e-6), recomputed every Newton
+  iteration (`friction_constraint.py`, `constr_force_prev_iter.n`). With a
+  cold start (λ = 0), Newton iteration 0 has no friction rows and they appear
+  from iteration 1 on. Later iterations can switch a contact's rows on or
+  off as λ_n crosses the gate.
+- What else changes between Newton iterations is which rows are stiff: the
   Fischer–Burmeister linearisation scales J by ∂φ/∂gap and sets
   c = (∂φ/∂λ + compliance)/dt², so a row that flips between pushing and
   separating (or stick and slip) flips between ρ ≫ 1 and ρ ≪ 1.
-- So the graph can be built once per step; features update every Newton
-  iteration; Z₂ is recomputed when the stiff pattern (ρ > 1) changes. A
-  stale Z₂ only costs iterations. In `CONTACT_EQUALITY` mode the stiff
-  pattern is fixed within a step, so S and Z₂ could be reused across
-  Newton iterations.
+- So the graph can be built once per step over all candidate rows, with
+  friction nodes masked by the per-iteration gate; features update every
+  Newton iteration; Z₂ is recomputed when the stiff pattern (ρ > 1) or the
+  set of active friction rows changes. A stale Z₂ only costs iterations. In
+  `CONTACT_EQUALITY` mode the stiff pattern is fixed within a step, but the
+  friction gate still is not, so S and Z₂ can be reused across Newton
+  iterations only while no contact crosses the gate.
 
 **Order of work suggested**
 1. Stress scenes and a max ρ^S-at-stop diagnostic (≤ τ means the
