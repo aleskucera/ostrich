@@ -1060,3 +1060,133 @@ experiments so far; `deflation.py` has only unit-vector row deflation.
 3. Oracle Z₂ = the outlier eigenvectors, same column count: the ceiling
    for any learned Z₂.
 4. The GNN, only if the gap between 2 and 3 is large in the stress scenes.
+
+## Direct Cholesky of the whole A as the baseline DPCR has to beat (2026-12-14)
+
+The question: is it faster to factor the whole A every Newton iteration and solve
+it directly, rather than to deflate and iterate? Measured in the engine on the
+9 wheeled scenes, on top of f292492 (not committed at the time of writing).
+
+**Engine option** (`linear.solver = "cholesky"`, `src/ostrich/optim/direct_cholesky.py`)
+- Per world, the active rows are moved to the front. The dense active block of A
+  is assembled (identity on the padding), then factored by a blocked Cholesky in
+  B × B tiles over that world's active blocks only. Blocked forward/back
+  substitution follows, with `cholesky_refine_steps` steps of iterative
+  refinement (residual from the engine's float32 matvec).
+- The factorization runs in the preconditioner phase, once per Newton iteration.
+  The solver is graph-capturable and also used by the adjoint.
+  `tests/test_cholesky_solver.py` (16 tests) pass.
+- **Float64 is required.** On these systems float32 Cholesky of the whole A
+  breaks down: Jackal stairs has cond(A) 1.8e11 and cond(D A D) 3e7 > 1/ε₃₂, and
+  LAPACK `spotrf` fails too. So the entries are assembled in float64 from the
+  float32 J, M⁻¹ and C, and the factor and the solves are float64. B = 40 in
+  float64 (the kernels need ~6 B × B tiles of shared memory; 64 does not fit on
+  the RTX 3090, and Warp then only warns and returns garbage). DPCR never needs
+  this because it factors only A_SS, which is well conditioned.
+
+**Setup**
+- `test_scripts/deflation/time_wheeled.py`: dt 0.02, 100 steps, one world,
+  `examples/conf/engine/ostrich.yaml` (Newton cap 16, PCR cap 26, tol = atol =
+  1e-3); RTX 3090 (cuda:0). Data: `data/baselines/wheeled_timing.json`.
+- Both passes roll out as production does: one CUDA graph per step (collide +
+  `engine.step` with the Newton loop in `capture_while` + state copy), replayed
+  once per step. Iterations and residuals are recorded on the GPU inside the
+  graph (`engine_dpcr.py` `graph_rollout`, `NewtonSolveRecorder`). Checked
+  against the eager rollout on Jackal stairs: same statistics within float
+  atomics noise, every Newton solve recorded, 3–15× faster.
+- *ms per step*: median over 5 states in the last 80% of the rollout of a CUDA
+  graph replay of the production step (100 warm-up + 100 timed replays).
+  *Per Newton iteration*: the per-component profiler, counting only the
+  iterations the production step runs. Newton and PCR statistics are over the
+  Newton solves of the last 80% of steps.
+
+**ms per step** (fastest in bold):
+
+| scene | Jacobi PCR | DPCR + 8 strength | DPCR + 8 ρ | ρ-pivoted | Cholesky r0 | Cholesky r1 | r0 / DPCR ρ |
+|---|---|---|---|---|---|---|---|
+| helhest flat | **5.1** | 6.4 | 6.3 | 9.8 | 6.4 | 7.4 | 1.0 |
+| helhest surface | 18.3 | 15.9 | **15.4** | 19.2 | 25.7 | 27.7 | 1.7 |
+| helhest stairs | 9.5 | 6.6 | **6.0** | 9.9 | 10.7 | 12.6 | 1.8 |
+| taros6 flat | **4.3** | 9.4 | 9.6 | 14.0 | 16.2 | 19.2 | 1.7 |
+| taros6 surface | 18.3 | 11.6 | **11.4** | 15.2 | 40.2 | 46.1 | 3.5 |
+| taros6 stairs | 14.8 | 8.4 | **8.3** | 12.1 | 25.0 | 29.3 | 3.0 |
+| jackal flat | 6.0 | 4.7 | 3.1 | 7.1 | **2.75** | 2.9 | 0.9 |
+| jackal surface | 16.1 | 8.3 | **7.5** | 11.9 | 18.0 | 20.8 | 2.4 |
+| jackal stairs | 7.8 | 6.5 | **6.4** | 9.4 | 9.9 | 12.0 | 1.6 |
+
+**Per Newton iteration, Cholesky r0 vs DPCR + 8 ρ** (ms; setup = preconditioner
+phase, i.e. the factorization for Cholesky; Newton = mean iterations per step):
+
+| scene | Cholesky setup | Cholesky solve | DPCR ρ setup | DPCR ρ solve | Newton: Jacobi / DPCR ρ / Cholesky r0 |
+|---|---|---|---|---|---|
+| helhest flat | 0.19 | 0.11 | 0.06 | 0.26 | 16.0 / 16.0 / 14.8 |
+| helhest surface | 0.66 | 0.23 | 0.06 | 0.21 | 16.0 / 16.0 / 16.0 |
+| helhest stairs | 0.37 | 0.15 | 0.06 | 0.20 | 15.8 / 15.4 / 15.5 |
+| taros6 flat | 0.69 | 0.23 | 0.10 | 0.41 | 16.0 / 16.0 / 16.0 |
+| taros6 surface | 1.77 | 0.37 | 0.10 | 0.27 | 16.0 / 16.0 / 16.0 |
+| taros6 stairs | 1.12 | 0.32 | 0.10 | 0.29 | 16.0 / 16.0 / 15.9 |
+| jackal flat | 0.20 | 0.10 | 0.06 | 0.32 | 15.6 / 9.4 / 8.7 |
+| jackal surface | 0.65 | 0.24 | 0.06 | 0.21 | 16.0 / 16.0 / 16.0 |
+| jackal stairs | 0.38 | 0.15 | 0.06 | 0.30 | 15.4 / 14.2 / 13.8 |
+
+Linear-solver quality: Cholesky reaches a relative residual p90 of 2.6e-7–2.1e-4
+(float32 floor). Jacobi PCR hits the 26-iteration cap in 55–64% of solves on
+taros6 surface/stairs and jackal surface/stairs (residual p90 up to 0.13). Both
+DPCR top-8 variants hit it in ≤ 6% of solves (residual p90 ≤ 9.4e-4).
+
+**Findings**
+1. **On the RTX 3090 the direct solve is not a threat: DPCR + 8 ρ rows is
+   1.6–3.5× faster on the 7 non-flat or large scenes.** Cholesky wins only on
+   Jackal flat (2.75 vs 3.1 ms) and ties on Helhest flat. The gap per step
+   matches 16 × the difference in cost per Newton iteration (TAROS surface:
+   (2.14 − 0.37) × 16 ≈ 28 ms vs 28.8 measured). So the factorization alone
+   decides it.
+2. **Exact linear solves barely reduce Newton iterations.** Newton stays at its
+   cap of 16 on 7 of 9 scenes with residuals of ~1e-6. What remains is the
+   nonlinear contact/friction problem, which no linear solver fixes. Jackal flat
+   is the exception (Jacobi 15.6 → Cholesky 8.7 Newton iterations), and there
+   Cholesky wins.
+3. **One refinement step only adds cost:** 10–20% slower than r0, with the same
+   Newton counts and residual. The residual is computed in float32, which hides
+   the refinement's gain.
+4. **Jacobi PCR remains the fastest on flat ground for Helhest and TAROS:** it
+   needs 2 PCR iterations and almost no setup. DPCR + 8 ρ is the fastest on
+   the 6 surface and stairs scenes, 1–8% ahead of strength rows (34% on Jackal
+   flat, where it ran fewer Newton iterations at the timed states). That gap
+   is within the noise: the same variant earlier measured 5.5 and 9.0 ms in
+   two runs, so only differences ≳ 10% are reliable. ρ-pivoted is 25–65%
+   behind DPCR + 8 ρ (2.3× on Jackal flat), mostly from its setup of
+   0.17–0.28 ms per Newton iteration.
+
+**Comment: float64 runs at 1/64 of float32 speed on the RTX 3090.** This
+handicaps the Cholesky baseline, and the result is specific to consumer GPUs:
+- **Hardware.** GA102 (RTX 3090) has 2 FP64 units per SM against 128 FP32 lanes:
+  1/64 of the rate, ≈ 0.56 vs 35.6 TFLOPS for the whole GPU. Data-center GPUs
+  run FP64 at 1/2 of FP32: A100 (GA100) has 32 FP64 units per SM, 9.7 vs 19.5
+  TFLOPS; H100 SXM has 64 per SM, 34 vs 67 TFLOPS.
+- **Why the per-SM rate is what counts.** One world's factorization runs in one
+  thread block, so on one SM. That SM's FP64 rate on the 3090 is ≈ 2 units × 2
+  flop × 1.7 GHz ≈ 6.8 GFLOP/s. A dense Cholesky of the padded K = 280 block
+  (TAROS surface, ≤ 258 active rows) is K³/3 ≈ 7.3 MFLOP ≈ 1.1 ms. That is the
+  same order as the measured 1.77 ms setup, which also includes the float64
+  assembly. So the factor is plausibly FP64-throughput bound (an estimate, not
+  profiled).
+- **What changes on an A100/H100.** The per-SM FP64 rate is 16–32× higher, so
+  that 1.1 ms could fall to tens of µs, until latency and shared-memory traffic
+  take over. The Cholesky setup could then drop to the level of DPCR's
+  (0.06–0.10 ms), making the direct solve competitive or faster on every scene.
+  The 3090 result therefore shows that float64 is expensive here. It does not
+  show that a direct solve loses on all hardware.
+- **What does not change.** Float32 cannot replace float64 on any GPU: the whole
+  A is too ill-conditioned (cond(D A D) 3e7 > 1/ε₃₂). DPCR stays in float32
+  because it factors only the well-conditioned A_SS. Newton counts (finding 2)
+  are hardware independent.
+
+**Next steps**
+- Time the float64 Cholesky on an A100/H100. The fp64 rate is the main factor
+  that would change the conclusion.
+- Cheap check on the 3090: time the factor with `cholesky_precision="float32"`
+  (numerically unusable here, but its time shows how much of the 1.77 ms is the
+  FP64 rate rather than latency).
+- With many worlds (W ≫ 1), all SMs factor in parallel and whole-GPU throughput
+  matters. Time W = 64 before generalising from W = 1.

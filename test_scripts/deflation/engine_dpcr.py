@@ -23,6 +23,8 @@ forward_time     (Fig. 3)  GPU time per Newton iteration and per time step, at s
                            selection, A Z, Cholesky, L⁻¹ [, E⁻¹], diag(A_F)) and the PCR solve
                            from the engine's per-component profiler, counting only the Newton
                            iterations the production step runs, and the whole engine.step.
+Both roll the scene out as production does (graph_rollout: one CUDA graph per step, Newton
+loop in capture_while); the adjoint experiments keep the eager rollout (they save every step).
 adjoint_errors   (Fig. 4)  relative error of trajectory gradients against the same backward
                            pass with dense float64 adjoint solves. Adjoint variants: Jacobi
                            PCR; DPCR (explicit / triangular E⁻¹), A_SS refactored at the saved
@@ -121,16 +123,89 @@ def rollout(model, engine, scene, buffer=None, offset=None, on_step=None):
     return states
 
 
+STATE_FIELDS = ("body_q", "body_qd", "joint_q", "joint_qd")      # BaseSimulator._copy_state
+
+
+def graph_rollout(model, engine, scene, keep=(), after_step=None):
+    """The production loop (InteractiveSimulator with use_cuda_graph, steps_per_segment 1):
+    clear_forces + collide + engine.step (Newton loop in capture_while, early exit) + copy of
+    the new state into the current one, captured once as a CUDA graph and replayed once per
+    step. The targets and kinematic poses are written between replays. `after_step()` is
+    captured into the graph after engine.step. Returns {i: copy of the state at the start of
+    step i} for i in `keep`."""
+    cur, nxt = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, cur)
+    control, drive = model.control(), driver_for(model, scene)
+    contacts = model.collide(cur)                    # allocate the contact buffer outside the graph
+    prof = engine.profiler                           # the per_component profiler would unroll
+    engine.profiler = EngineProfiler("off", prof.n_iters, engine.device)   # max_iters, no early exit
+    with wp.ScopedCapture() as capture:
+        cur.clear_forces()
+        model.collide(cur, contacts)
+        engine.step(cur, nxt, control, contacts, scene.dt)
+        if after_step is not None:
+            after_step()
+        for f in STATE_FIELDS:
+            wp.copy(getattr(cur, f), getattr(nxt, f))
+    engine.profiler = prof
+    kept = {}
+    for i in range(scene.steps):
+        if i in keep:
+            kept[i] = model.state()
+            for f in STATE_FIELDS:
+                wp.copy(getattr(kept[i], f), getattr(cur, f))
+        drive(i)
+        set_targets(model, control, scene, i)
+        wp.capture_launch(capture.graph)
+    return kept
+
+
 # ---------------------------------------------------------------- Fig. 2: production budget
 
-class NewtonSolveRecorder:
-    """Wraps engine.cr_solver.solve; records iterations and the true relative residual of
-    the Newton solves (the warm-start solves write to a different x and are skipped)."""
+@wp.kernel
+def _record_solve_kernel(iters: wp.array(dtype=int), r: wp.array2d(dtype=float), b: wp.array2d(dtype=float),
+                         counters: wp.array(dtype=int), out_iters: wp.array2d(dtype=int),
+                         out_res: wp.array2d(dtype=float)):
+    w = wp.tid()
+    rr, bb = wp.float64(0.0), wp.float64(0.0)
+    for i in range(r.shape[1]):
+        rr += wp.float64(r[w, i]) * wp.float64(r[w, i])
+        bb += wp.float64(b[w, i]) * wp.float64(b[w, i])
+    s, k = counters[0], counters[1]
+    if s < out_res.shape[0] and k < out_res.shape[1]:
+        wp.atomic_max(out_res, s, k, float(wp.sqrt(rr) / wp.max(wp.sqrt(bb), wp.float64(1e-30))))
+        if w == 0:
+            out_iters[s, k] = iters[0]
 
-    def __init__(self, engine):
+
+@wp.kernel
+def _next_solve_kernel(counters: wp.array(dtype=int)):
+    counters[1] = counters[1] + 1
+
+
+@wp.kernel
+def _end_step_kernel(newton_count: wp.array(dtype=int), counters: wp.array(dtype=int), out_newton: wp.array(dtype=int)):
+    s = counters[0]
+    if s < out_newton.shape[0]:
+        out_newton[s] = newton_count[0]
+    counters[0] = s + 1
+    counters[1] = 0
+
+
+class NewtonSolveRecorder:
+    """Wraps engine.cr_solver.solve; records on the GPU, so that a CUDA graph replays it, the
+    iterations and the true relative residual max_w ‖b − A x‖/‖b‖ of each Newton solve (the
+    warm-start solves write to a different x and are skipped), and, in end_step (captured
+    after engine.step), the step's Newton iterations. Unused slots keep iterations −1."""
+
+    def __init__(self, engine, steps):
         self.engine, self.orig = engine, engine.cr_solver.solve
-        self.step, self.records = 0, []                  # (step, iterations, rel. residual)
         self._r = wp.zeros_like(engine.data.rhs)
+        n = engine.config.nr.max_iters
+        self.counters = wp.zeros(2, dtype=int)          # step, Newton solve within the step
+        self.iters = wp.full((steps, n), -1, dtype=int)
+        self.res = wp.zeros((steps, n), dtype=float)
+        self.newton = wp.zeros(steps, dtype=int)
         engine.cr_solver.solve = self
 
     def __call__(self, A, b, x, preconditioner, iters, tol, atol, log=False):
@@ -138,15 +213,19 @@ class NewtonSolveRecorder:
         if x.ptr != self.engine.data.dconstr_force.full.ptr:
             return
         self.engine.A_op.matvec(x, b, self._r, -1.0, 1.0)        # r = b − A x
-        rel = np.linalg.norm(self._r.numpy(), axis=1) / np.maximum(np.linalg.norm(b.numpy(), axis=1), 1e-30)
-        self.records.append((self.step, int(self.engine.cr_solver.iter_count.numpy()[0]), float(rel.max())))
+        wp.launch(_record_solve_kernel, dim=b.shape[0], inputs=[
+            self.engine.cr_solver.iter_count, self._r, b, self.counters, self.iters, self.res])
+        wp.launch(_next_solve_kernel, dim=1, inputs=[self.counters])
+
+    def end_step(self):
+        wp.launch(_end_step_kernel, dim=1, inputs=[self.engine.data.iter_count, self.counters, self.newton])
 
 
 def forward_budget(scene_name):
     """Per variant (None where it does not apply), over the Newton solves of the last 80% of
     steps: PCR iterations per Newton solve (p50, share at the cap), relative residual (p50,
     p90), Newton iterations per step (mean), and PCR iterations per time step, i.e. summed
-    over the step's Newton solves (p50, mean)."""
+    over the step's Newton solves (p50, mean). The rollout is the production CUDA graph."""
     scene = SCENES[scene_name]
     model, out = scene.build(1), {}
     for name, linear in VARIANTS.items():
@@ -154,19 +233,17 @@ def forward_budget(scene_name):
         if engine is None:
             out[name] = None
             continue
-        rec, newton_its = NewtonSolveRecorder(engine), []
-
-        def on_step(i):
-            rec.step = i + 1
-            newton_its.append(int(engine.data.iter_count.numpy()[0]))
-
-        rollout(model, engine, scene, on_step=on_step)
+        rec = NewtonSolveRecorder(engine, scene.steps)
+        graph_rollout(model, engine, scene, after_step=rec.end_step)
         first = int(HELD_OUT * scene.steps)
-        r = np.array([(it, res) for step, it, res in rec.records if step >= first])
-        per_step = np.array([sum(it for s, it, _ in rec.records if s == step) for step in range(first, scene.steps)])
-        out[name] = dict(iters_p50=float(np.median(r[:, 0])), at_cap=float(np.mean(r[:, 0] >= linear.max_iters)),
-                         res_p50=float(np.median(r[:, 1])), res_p90=float(np.percentile(r[:, 1], 90)),
-                         newton_mean=float(np.mean(newton_its[first:])), solves=len(r),
+        its, res, newton_its = rec.iters.numpy()[first:], rec.res.numpy()[first:], rec.newton.numpy()[first:]
+        done = its >= 0
+        assert (done.sum(axis=1) == newton_its).all(), "a Newton solve was not recorded"
+        r_its, r_res = its[done], res[done]
+        per_step = np.where(done, its, 0).sum(axis=1)
+        out[name] = dict(iters_p50=float(np.median(r_its)), at_cap=float(np.mean(r_its >= linear.max_iters)),
+                         res_p50=float(np.median(r_res)), res_p90=float(np.percentile(r_res, 90)),
+                         newton_mean=float(np.mean(newton_its)), solves=int(done.sum()),
                          step_iters_p50=float(np.median(per_step)), step_iters_mean=float(np.mean(per_step)))
     return out
 
@@ -210,7 +287,7 @@ def forward_time(scene_name, num_worlds=1, samples=5, replays=20, step_replays=1
         if engine is None:
             out[name] = None
             continue
-        states = rollout(model, engine, scene)
+        states = graph_rollout(model, engine, scene, keep=at)
         control = model.control()
         prof = engine.profiler
         prof_off = EngineProfiler("off", prof.n_iters, engine.device)

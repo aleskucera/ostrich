@@ -11,10 +11,11 @@ examples/conf/engine/ostrich.yaml. The variants change only linear.*:
     Cholesky, refine 0 | 1   direct float64 Cholesky of the active rows of A, with 0 or 1
                              step of iterative refinement (linear.solver = "cholesky")
 
-Measured with engine_dpcr.py: forward_budget (Newton iterations per step and linear-solver
-iterations over the last 80% of the rollout) and forward_time (CUDA-graph replays of the
-production engine.step at 5 states along the rollout: ms per step, and ms per Newton
-iteration of the preconditioner/factor phase and the solve phase).
+Measured with engine_dpcr.py, rolled out as CUDA graphs like production: forward_budget
+(Newton iterations per step and linear-solver iterations over the last 80% of the rollout)
+and forward_time (CUDA-graph replays of the production engine.step at 5 states along the
+rollout: ms per step, and ms per Newton iteration of the preconditioner/factor phase and the
+solve phase).
 
 Run (from the repo root, on cuda:0):
     PYTHONPATH=. .venv/bin/python test_scripts/deflation/time_wheeled.py [--robot R] [--map M]
@@ -63,15 +64,18 @@ def wheeled_scene(robot, map_name):
     eng = hydra.utils.instantiate(OmegaConf.load(W.CONF_DIR / "engine/ostrich.yaml"))
     overrides = {f.name: getattr(eng, f.name) for f in dataclasses.fields(eng) if f.name not in ("linear", "profiling")}
 
+    # Built once per scene and shared by forward_budget and forward_time, as engine_dpcr.py
+    # already shares one model across the variants (each rollout starts from model.state()).
+    model = W.build_model(robot, map_name, ex_cfg)[0]
+    # Only joint_target_vel is written per step; the position targets (TAROS steering)
+    # stay at the model default, which must be the "straight ahead" zero of the driver.
+    assert not model.control().joint_target_pos.numpy().any()
+
     def build(num_worlds):
         assert num_worlds == 1, "the wheeled scenes are built with one world"
-        model = W.build_model(robot, map_name, ex_cfg)[0]
-        # Only joint_target_vel is written per step; the position targets (TAROS steering)
-        # stay at the model default, which must be the "straight ahead" zero of the driver.
-        assert not model.control().joint_target_pos.numpy().any()
         return model
 
-    driver = W.Driver(robot, build(1).joint_dof_count, DT)
+    driver = W.Driver(robot, model.joint_dof_count, DT)
     seq = []
     for _ in range(STEPS):
         pos, vel = driver.targets()
