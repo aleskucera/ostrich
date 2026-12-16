@@ -6,7 +6,8 @@ A baseline for (D)PCR, with no Krylov iterations. Per Newton iteration
 
     1. the active rows of each world are moved to the front (perm, n_act),
     2. the dense active block of A is assembled into a K x K matrix E, with an identity
-       on the padding up to the next multiple of the block size B,
+       on the padding up to the next multiple of the block size B (the lower block triangle
+       of the active blocks only; the rest of E is not used),
     3. E = L Lᵀ by a blocked Cholesky in global memory (B x B tiles, one block of threads
        per world) that stops after the world's ceil(n_act / B) active blocks.
 
@@ -85,6 +86,7 @@ def _make_kernels(B: int, dtype):
     def assemble(
         perm: wp.array(dtype=wp.int32, ndim=2),
         n_act: wp.array(dtype=wp.int32),
+        n_blocks: wp.array(dtype=wp.int32),
         J_values: wp.array(dtype=wp.spatial_vector, ndim=3),
         constraint_body_idx: wp.array(dtype=wp.int32, ndim=3),
         C_values: wp.array(dtype=wp.float32, ndim=2),
@@ -93,8 +95,12 @@ def _make_kernels(B: int, dtype):
         regularization: float,
         E: wp.array(dtype=dtype, ndim=3),
     ):
-        """E[a, b] = A[perm a, perm b] on the active block, identity on the padding."""
+        """E[a, b] = A[perm a, perm b] on the active rows, identity on the padding of the last
+        active block. Only what blocked_cholesky reads is written: the lower block triangle of
+        the world's n_blocks active blocks."""
         w, a, b = wp.tid()
+        if a >= n_blocks[w] * B or b // B > a // B:
+            return
         n = n_act[w]
         v = dtype(0.0)
         if a < n and b < n:
@@ -262,8 +268,8 @@ class DirectCholesky:
                   outputs=[self.perm, self.n_act, self.n_blocks], device=dev)
         wp.launch(
             self._k["assemble"], dim=(dims.N_w, self.K, self.K),
-            inputs=[self.perm, self.n_act, data.J_values.full, data.constr_body_idx.full, data.C_values.full,
-                    model.body_inv_mass, data.world_inv_inertia, self.regularization],
+            inputs=[self.perm, self.n_act, self.n_blocks, data.J_values.full, data.constr_body_idx.full,
+                    data.C_values.full, model.body_inv_mass, data.world_inv_inertia, self.regularization],
             outputs=[self.E], device=dev,
         )
         wp.launch_tiled(self._k["cholesky"], dim=[dims.N_w], inputs=[self.E, self.L, self.n_blocks],

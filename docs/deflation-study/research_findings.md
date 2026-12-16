@@ -1129,7 +1129,7 @@ phase, i.e. the factorization for Cholesky; Newton = mean iterations per step):
 | jackal surface | 0.65 | 0.24 | 0.06 | 0.21 | 16.0 / 16.0 / 16.0 |
 | jackal stairs | 0.38 | 0.15 | 0.06 | 0.30 | 15.4 / 14.2 / 13.8 |
 
-Linear-solver quality: Cholesky reaches a relative residual p90 of 2.6e-7–2.1e-4
+Linear-solver quality: Cholesky reaches a relative residual p90 of 1.9e-7–2.1e-4
 (float32 floor). Jacobi PCR hits the 26-iteration cap in 55–64% of solves on
 taros6 surface/stairs and jackal surface/stairs (residual p90 up to 0.13). Both
 DPCR top-8 variants hit it in ≤ 6% of solves (residual p90 ≤ 9.4e-4).
@@ -1141,17 +1141,21 @@ DPCR top-8 variants hit it in ≤ 6% of solves (residual p90 ≤ 9.4e-4).
    matches 16 × the difference in cost per Newton iteration (TAROS surface:
    (2.14 − 0.37) × 16 ≈ 28 ms vs 28.8 measured). So the factorization alone
    decides it.
-2. **Exact linear solves barely reduce Newton iterations.** Newton stays at its
-   cap of 16 on 7 of 9 scenes with residuals of ~1e-6. What remains is the
-   nonlinear contact/friction problem, which no linear solver fixes. Jackal flat
-   is the exception (Jacobi 15.6 → Cholesky 8.7 Newton iterations), and there
-   Cholesky wins.
-3. **One refinement step only adds cost:** 10–20% slower than r0, with the same
-   Newton counts and residual. The residual is computed in float32, which hides
-   the refinement's gain.
+2. **Direct linear solves barely reduce Newton iterations.** With Cholesky r0
+   the mean over the last 80% of the rollout is at the cap of 16 (≥ 15.9) on 5
+   of 9 scenes: Helhest surface, all three TAROS scenes and Jackal surface. It
+   is 13.8–15.5 on Helhest flat, Helhest stairs and Jackal stairs, at most 1.6
+   below Jacobi PCR. This is with linear residuals (p90) of 1.9e-7–2.1e-4,
+   depending on the scene, so the accuracy of the linear solve is not what
+   limits Newton there. The likely cause is the nonlinear contact/friction
+   problem (not diagnosed). Jackal flat is the exception: 15.6 with Jacobi,
+   8.7 with Cholesky r0 and 8.4–10.4 with the DPCR variants.
+3. **One refinement step only adds cost:** 5–21% slower than r0, with about the
+   same residual and Newton counts (except Jackal flat, 8.7 → 7.4). The
+   residual is computed in float32, which hides the refinement's gain.
 4. **Jacobi PCR remains the fastest on flat ground for Helhest and TAROS:** it
    needs 2 PCR iterations and almost no setup. DPCR + 8 ρ is the fastest on
-   the 6 surface and stairs scenes, 1–8% ahead of strength rows (34% on Jackal
+   the 6 surface and stairs scenes, 1–9% ahead of strength rows (34% on Jackal
    flat, where it ran fewer Newton iterations at the timed states). That gap
    is within the noise: the same variant earlier measured 5.5 and 9.0 ms in
    two runs, so only differences ≳ 10% are reliable. ρ-pivoted is 25–65%
@@ -1189,4 +1193,171 @@ handicaps the Cholesky baseline, and the result is specific to consumer GPUs:
   (numerically unusable here, but its time shows how much of the 1.77 ms is the
   FP64 rate rather than latency).
 - With many worlds (W ≫ 1), all SMs factor in parallel and whole-GPU throughput
-  matters. Time W = 64 before generalising from W = 1.
+  matters. Time W = 64 before generalising from W = 1. Done 2026-12-16, next section.
+
+## Multi-world comparison: Jacobi PCR, DPCR + 8 ρ rows, direct Cholesky (2026-12-16)
+
+Same three-way question as the previous section, but for a batch of W = 4, 16, 64
+different worlds. Measured on top of eb91220 (not committed at the time of
+writing), RTX 3090 (cuda:0), single run.
+
+**Setup**
+- `test_scripts/deflation/time_multiworld.py --worlds 4 16 64` (16 min). Data:
+  `data/baselines/multiworld_timing.json`. Same scenes, engine config (Newton cap
+  16, PCR cap 26, tol = atol = 1e-3), dt 0.02 and 100 steps as before. J = Jacobi
+  PCR, D = DPCR + 8 ρ rows, C = Cholesky without refinement (float64).
+- **The worlds differ** (`time_wheeled.py` `world_variation`): flat and stairs
+  start up to 0.3 m back, ±0.3 m sideways, yaw ±15°; surface starts within ±3 m
+  with any yaw; drive speed × 0.7–1. World 0 is the one-world run, and a batch is
+  the first W worlds of the larger ones. On surface at W = 64, 4–5 Jackals and up to
+  2 Helhests tip over (depends on the solver); they were kept.
+- **How a batch runs.** Every world has its own A and its own PCR scalars, but the
+  PCR loop and the Newton loop each stop only when all worlds have converged (or at
+  the cap). So the slowest world sets the iteration count.
+- **Contact buffers.** Newton's contact buffers are shared by all worlds. With the
+  defaults, Helhest on surface overflows the contact buffer at W = 16 (2733 > 1872)
+  and also the mesh contact reducer at W = 64 (1.11M > 1M slots, no warning);
+  contacts are dropped and 62 of 64 robots sank into the terrain. The scenes now
+  size both buffers by W, and `graph_rollout` raises on overflow. Earlier W = 64
+  runs on mesh terrain (to_do item 1) probably had this problem (not rechecked).
+- *ms per step*: GPU time of `engine.step` for the whole batch, median over the last
+  80 steps of the rollout. Each solver runs its own rollout. The one-world table
+  above used replays at 5 states instead; here both measures agree within ~10%
+  in most cases.
+
+**Size of A.** n = active rows of one world's A. Over the 64 varied worlds and all 100
+steps, at the last Newton iteration of each step (DPCR rollout); W = 1 = all Newton
+systems of the nominal one-world run (`data/baselines/wheeled/`). Normal and friction are
+medians taken separately, so they need not add up to n:
+
+| scene | n median | p10–p90 | max | W = 1 median / max | joint + control | normal | friction | DPCR factors (k) | allocated rows |
+|---|---|---|---|---|---|---|---|---|---|
+| helhest flat | 51 | 47–55 | 57 | 51 / 57 | 18 | 13 | 20 | 26 | 786 |
+| helhest surface | 130 | 122–134 | 138 | 128 / 138 | 18 | 40 | 72 | 26 | 786 |
+| helhest stairs | 80 | 58–103 | 124 | 89 / 119 | 18 | 27 | 34 | 26 | 786 |
+| taros6 flat | 132 | 128–136 | 138 | 132 / 138 | 72 | 22 | 38 | 80 | 840 |
+| taros6 surface | 221 | 174–241 | 258 | 209 / 258 | 72 | 51 | 98 | 80 | 840 |
+| taros6 stairs | 150 | 132–183 | 224 | 164 / 226 | 72 | 28 | 50 | 80 | 840 |
+| jackal flat | 72 | 72–72 | 72 | 72 / 72 | 24 | 16 | 32 | 32 | 792 |
+| jackal surface | 138 | 114–153 | 168 | 126 / 150 | 24 | 38 | 76 | 32 | 792 |
+| jackal stairs | 81 | 72–111 | 144 | 90 / 141 | 24 | 19 | 38 | 32 | 792 |
+
+Joint and control rows are fixed per robot; the rest are contacts (one normal and up to
+two friction rows each). DPCR factors k = joint + control + 8 rows, Cholesky all n.
+
+**Timing: ms per step for all W worlds** (fastest in bold):
+
+| scene | W=4 J | W=4 D | W=4 C | W=16 J | W=16 D | W=16 C | W=64 J | W=64 D | W=64 C | C / D at W=64 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| helhest flat | **5.0** | 6.8 | 6.6 | **5.9** | 8.5 | 8.1 | **9.3** | 13.7 | 14.3 | 1.0 |
+| helhest surface | 21.7 | **15.7** | 24.6 | 24.1 | **17.0** | 26.4 | 27.4 | **21.3** | 33.9 | 1.6 |
+| helhest stairs | 11.9 | **6.7** | 10.6 | 14.8 | **8.7** | 12.2 | 17.7 | **13.1** | 18.9 | 1.4 |
+| taros6 flat | **4.3** | 13.1 | 14.9 | **5.6** | 18.5 | 16.9 | **9.3** | 34.4 | 24.1 | 0.7 |
+| taros6 surface | 19.2 | **12.9** | 41.9 | 19.8 | **15.2** | 48.9 | **24.1** | 26.4 | 62.5 | 2.4 |
+| taros6 stairs | 14.4 | **10.8** | 22.9 | **15.5** | 15.7 | 24.8 | **18.3** | 27.5 | 32.3 | 1.2 |
+| jackal flat | 5.7 | 12.0 | **2.4** | 13.0 | 19.1 | **7.6** | 15.5 | 24.1 | **14.1** | 0.6 |
+| jackal surface | 15.7 | **9.5** | 16.9 | 16.8 | **14.3** | 18.5 | **19.3** | 24.1 | 29.7 | 1.2 |
+| jackal stairs | 13.8 | **9.6** | 9.9 | 14.7 | 17.7 | **11.4** | **17.3** | 23.7 | 18.1 | 0.8 |
+
+**Timing: ms per Newton iteration at W = 64** (setup = preconditioner phase, i.e. the
+factorization for C; median over 5 states):
+
+| scene | J setup | J solve | D setup | D solve | C setup | C solve |
+|---|---|---|---|---|---|---|
+| helhest flat | 0.01 | 0.46 | 0.12 | 0.60 | 0.60 | 0.17 |
+| helhest surface | 0.01 | 0.93 | 0.12 | 0.45 | 1.06 | 0.28 |
+| helhest stairs | 0.01 | 0.93 | 0.13 | 0.53 | 0.79 | 0.22 |
+| taros6 flat | 0.01 | 0.47 | 0.41 | 1.55 | 1.09 | 0.26 |
+| taros6 surface | 0.01 | 0.99 | 0.41 | 0.75 | 2.86 | 0.53 |
+| taros6 stairs | 0.01 | 0.96 | 0.41 | 1.21 | 1.51 | 0.34 |
+| jackal flat | 0.01 | 0.83 | 0.19 | 1.18 | 0.58 | 0.17 |
+| jackal surface | 0.01 | 0.91 | 0.14 | 1.02 | 1.16 | 0.30 |
+| jackal stairs | 0.01 | 0.91 | 0.17 | 1.15 | 0.76 | 0.21 |
+
+**Accuracy at W = 64.** Linear = ‖b − A x‖/‖b‖ of the Newton solves, p90 over worlds
+and solves. Newton = residual norm of the iterate the engine accepted, p50 and p90 over
+worlds and steps:
+
+| scene | linear J | D | C | Newton p50 J | D | C | Newton p90 J | D | C |
+|---|---|---|---|---|---|---|---|---|---|
+| helhest flat | 4.8e-4 | 8.4e-5 | 5.0e-7 | 1.9e-5 | 1.9e-5 | 1.8e-5 | 3.9e-5 | 4.2e-5 | 4.1e-5 |
+| helhest surface | 8.2e-3 | 1.4e-5 | 1.2e-6 | 1.6e-3 | 1.7e-3 | 1.7e-3 | 2.7e-3 | 3.2e-3 | 3.2e-3 |
+| helhest stairs | 4.9e-3 | 1.3e-5 | 5.3e-7 | 1.3e-4 | 1.2e-4 | 1.1e-4 | 2.4e-3 | 2.4e-3 | 2.4e-3 |
+| taros6 flat | 5.6e-4 | 2.3e-4 | 1.6e-6 | 1.4e-4 | 1.4e-4 | 1.3e-4 | 2.6e-4 | 2.8e-4 | 2.7e-4 |
+| taros6 surface | 3.5e-1 | 8.5e-5 | 3.2e-5 | 6.3e-3 | 2.2e-3 | 2.2e-3 | 3.5e-2 | 1.6e-2 | 1.6e-2 |
+| taros6 stairs | 1.0e-1 | 1.6e-4 | 1.1e-5 | 3.9e-3 | 9.5e-4 | 1.0e-3 | 2.5e-2 | 1.2e-2 | 1.2e-2 |
+| jackal flat | 1.0e-3 | 2.3e-3 | 1.4e-4 | 9.2e-6 | 6.5e-6 | 4.5e-6 | 2.1e-5 | 1.3e-5 | 1.0e-5 |
+| jackal surface | 2.1e-1 | 5.2e-4 | 2.1e-4 | 2.0e-3 | 1.9e-3 | 2.0e-3 | 6.1e-3 | 6.7e-3 | 6.7e-3 |
+| jackal stairs | 1.4e-1 | 8.8e-4 | 2.1e-4 | 6.8e-4 | 1.3e-4 | 1.2e-4 | 3.9e-3 | 2.9e-3 | 3.1e-3 |
+
+Accuracy at W = 4 and 16 (linear p90, Newton p50):
+
+| scene | W=4 linear J | D | C | W=4 Newton p50 J | D | C | W=16 linear J | D | C | W=16 Newton p50 J | D | C |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| helhest flat | 6.2e-4 | 4.4e-4 | 2.9e-7 | 2.5e-5 | 2.6e-5 | 1.7e-5 | 5.7e-4 | 1.7e-4 | 4.3e-7 | 1.9e-5 | 1.9e-5 | 1.7e-5 |
+| helhest surface | 8.4e-3 | 1.8e-4 | 1.0e-6 | 1.5e-3 | 1.6e-3 | 1.6e-3 | 4.2e-3 | 3.8e-5 | 6.5e-7 | 1.4e-3 | 1.5e-3 | 1.5e-3 |
+| helhest stairs | 4.0e-3 | 2.6e-4 | 5.0e-7 | 1.2e-4 | 6.4e-5 | 8.1e-5 | 5.3e-3 | 4.9e-5 | 5.4e-7 | 1.2e-4 | 9.9e-5 | 9.7e-5 |
+| taros6 flat | 6.4e-4 | 6.8e-4 | 1.4e-6 | 1.2e-4 | 1.4e-4 | 1.3e-4 | 6.6e-4 | 3.5e-4 | 1.6e-6 | 1.2e-4 | 1.4e-4 | 1.3e-4 |
+| taros6 surface | 4.0e-1 | 1.5e-4 | 3.9e-5 | 6.0e-3 | 2.0e-3 | 1.9e-3 | 3.2e-1 | 9.7e-5 | 3.1e-5 | 4.7e-3 | 2.2e-3 | 2.2e-3 |
+| taros6 stairs | 1.1e-1 | 5.0e-4 | 1.2e-5 | 6.3e-3 | 1.5e-3 | 1.9e-3 | 1.1e-1 | 2.5e-4 | 1.1e-5 | 4.3e-3 | 1.2e-3 | 1.3e-3 |
+| jackal flat | 9.2e-4 | 7.9e-4 | 1.0e-4 | 1.2e-5 | 6.2e-6 | 5.7e-6 | 1.0e-3 | 2.1e-3 | 1.3e-4 | 8.8e-6 | 6.2e-6 | 4.7e-6 |
+| jackal surface | 2.1e-1 | 6.0e-4 | 2.1e-4 | 2.2e-3 | 2.2e-3 | 2.1e-3 | 2.2e-1 | 5.4e-4 | 2.0e-4 | 2.2e-3 | 2.1e-3 | 2.0e-3 |
+| jackal stairs | 1.2e-1 | 7.6e-4 | 1.8e-4 | 5.3e-4 | 7.9e-5 | 8.2e-5 | 1.4e-1 | 8.8e-4 | 2.0e-4 | 6.3e-4 | 1.2e-4 | 9.4e-5 |
+
+All runs: no non-finite world, no Cholesky factor failure, no contact overflow.
+
+**Why DPCR slows down with W.** Mean PCR iterations per Newton solve, for a world by
+itself and for the batch; share of batch solves at the 26-iteration cap; share of world
+solves that fell back to the joint/control rows because the factor with the ρ rows
+failed; mean Newton iterations with Cholesky:
+
+| scene | D per world | D batch W=4 | W=16 | W=64 | D at cap W=64 | J at cap W=64 | D fallbacks W=64 | Newton per world C | Newton batch C W=64 |
+|---|---|---|---|---|---|---|---|---|---|
+| helhest flat | 2.8 | 4.6 | 6.2 | 9.6 | 1% | 6% | 0 | 15.0 | 16.0 |
+| helhest surface | 2.2 | 3.0 | 3.5 | 5.3 | 2% | 94% | 0 | 16.0 | 16.0 |
+| helhest stairs | 1.9 | 3.1 | 4.8 | 6.8 | 3% | 80% | 0 | 15.4 | 16.0 |
+| taros6 flat | 4.9 | 9.1 | 14.6 | 20.6 | 46% | 19% | 0 | 16.0 | 16.0 |
+| taros6 surface | 2.1 | 2.6 | 3.5 | 6.5 | 9% | 100% | 0 | 16.0 | 16.0 |
+| taros6 stairs | 3.0 | 6.0 | 10.1 | 13.9 | 25% | 97% | 0 | 16.0 | 16.0 |
+| jackal flat | 7.9 | 13.5 | 22.8 | 23.5 | 87% | 75% | 7.5% | 7.6 | 15.8 |
+| jackal surface | 2.9 | 5.8 | 10.8 | 19.8 | 69% | 94% | < 0.1% | 16.0 | 16.0 |
+| jackal stairs | 4.8 | 9.8 | 19.4 | 22.7 | 82% | 91% | 3.1% | 13.1 | 16.0 |
+
+**Findings**
+1. **DPCR is the best choice at W = 4, but no solver wins overall at W = 64.** DPCR is
+   fastest on 6 of 9 scenes at W = 4, on 4 at W = 16 and on 2 (Helhest surface and
+   stairs) at W = 64. Jacobi is fastest on 6 scenes at W = 64, Cholesky on Jackal flat.
+   Some of these are ties within 5% (Jackal stairs at W = 4, TAROS stairs at W = 16,
+   Jackal stairs J vs C at W = 64).
+2. **Part of Jacobi's lead at W = 64 comes from stopping at the cap.** On TAROS surface
+   and stairs and on Jackal stairs, 91–100% of its batch solves hit the cap, the linear
+   residual p90 is 0.10–0.35, and the median Newton residual is 2.8–5.7× that of the other
+   two. On flat ground it is fast and equally accurate, except on Jackal flat, where its Newton
+   residual is 1.4–2.1× higher. On Jackal surface and the Helhest scenes its poorer linear
+   solves do not show in the Newton residual.
+3. **DPCR waits for the slowest world.** The need per world hardly changes with W (2–8
+   iterations), but the batch count grows: on Jackal surface from 5.8 to 19.8 for
+   2.9 per world.
+4. **DPCR's ρ rows also fail on Jackal.** At W = 64, 7.5% of the world solves on flat and
+   3.1% on stairs fell back (to_do item 4). One failure refactors the whole batch, and the
+   world continues without its ρ rows, which probably costs iterations too (not separated).
+   At W = 1 ρ-pivoted Cholesky had no such failures on these scenes (2026-12-10).
+5. **Cholesky catches up but does not overtake DPCR.** Its cost does not depend on
+   conditioning. At W = 64 it beats DPCR on TAROS flat, Jackal flat and Jackal stairs, is
+   about level on Helhest flat, and is 1.2–2.4× slower on the other five (1.6–3.5× slower on
+   seven scenes at W = 1). The fp64 comment above still applies.
+6. **DPCR and Cholesky reach about the same Newton residual**, although Cholesky's linear
+   residuals are 2.5–170× smaller (W = 64). Solving the linear systems beyond DPCR's
+   tolerance buys almost nothing here.
+7. **Newton waits for the slowest world too.** On Jackal flat with Cholesky a world needs
+   7.6 Newton iterations, the batch of 64 runs 15.8. On the other scenes most worlds are at
+   or near the cap of 16 by themselves.
+
+The Newton residual measures how well each step's equations are solved, not the error of
+the trajectory. Single run: treat differences below ~10% as ties.
+
+**Next steps**
+- Add ρ-pivoted Cholesky to this comparison: does it remove the Jackal fallbacks, and is
+  its higher setup cost worth it at W = 64?
+- Reduce the waiting: a lower PCR cap for DPCR, checked against the Newton residual.
+- A comparison at equal accuracy: time to reach a given Newton residual.

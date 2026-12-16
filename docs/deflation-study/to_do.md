@@ -220,11 +220,10 @@ Things to keep in mind:
   "more stiff rows help" saturates.
 - Record results in `research_findings.md`.
 
-## 7. Time the direct Cholesky baseline on all 9 wheeled scenes
+## 7. Time the direct Cholesky baseline on all 9 wheeled scenes (done at W = 1, RTX 3090)
 
 The baseline DPCR has to beat: solve the whole A by Cholesky, no Krylov
-iterations. Implemented 2026-12-13 (on top of a31950c, uncommitted at the
-time of writing):
+iterations. Implemented 2026-12-13 (f292492), timed 2026-12-14 (eb91220):
 - `linear.solver = "cholesky"` (`src/ostrich/optim/direct_cholesky.py`):
   active rows moved to the front per world, dense active block assembled
   (identity on the padding), blocked Cholesky in B x B tiles from global
@@ -249,33 +248,34 @@ time of writing):
 (all 9 scenes, 6 variants: Jacobi PCR, DPCR + 8 strength rows, DPCR + 8 ρ
 rows, ρ-pivoted, Cholesky refine 0 / 1). Results are merged per scene into
 `data/baselines/wheeled_timing.json`; `--robot` / `--map` run a subset.
-Takes ~30–35 min (2 min flat, 4–5 min surface, 3 min stairs per robot), so
-run it in the background.
+Takes ~17 min, so run it in the background. The rollouts are CUDA graphs and
+the model is built once per scene.
 
-**Done so far** (cancelled run, 4 of 9 scenes; ms per step, CUDA graph,
-RTX 3090, W = 1; Newton iterations per step in brackets; factor = setup
-per Newton iteration):
+**Result** (all 9 scenes; ms per step, CUDA graph, RTX 3090, W = 1; fastest
+in bold; Newton = mean iterations per step, Cholesky r0; factor = Cholesky r0
+setup per Newton iteration). Full tables and discussion: `research_findings.md`,
+"Direct Cholesky of the whole A as the baseline DPCR has to beat".
 
-| scene | Jacobi PCR | DPCR + 8 strength | DPCR + 8 ρ | ρ-pivoted | Cholesky r0 | Cholesky r1 (factor) |
-|---|---|---|---|---|---|---|
-| helhest flat | **4.4** (16) | 5.7 | 5.4 | 8.5 | 5.7 (14.9) | 6.6 (0.18 ms) |
-| helhest surface | 16.2 | 14.4 | **14.2** | 17.6 | 24.7 | 26.2 (0.61 ms) |
-| helhest stairs | 8.6 | 6.5 | **5.7** | 9.0 | 9.7 | 12.3 (0.39 ms) |
-| jackal stairs | 12.3 (15.6) | 6.5 | **5.7** | 8.0 | 9.1 | 10.8 (0.33 ms) |
+| scene | Jacobi PCR | DPCR + 8 strength | DPCR + 8 ρ | ρ-pivoted | Cholesky r0 | Cholesky r1 | Newton | factor (ms) |
+|---|---|---|---|---|---|---|---|---|
+| helhest flat | **5.1** | 6.4 | 6.3 | 9.8 | 6.4 | 7.4 | 14.8 | 0.19 |
+| helhest surface | 18.3 | 15.9 | **15.4** | 19.2 | 25.7 | 27.7 | 16.0 | 0.66 |
+| helhest stairs | 9.5 | 6.6 | **6.0** | 9.9 | 10.7 | 12.6 | 15.5 | 0.37 |
+| taros6 flat | **4.3** | 9.4 | 9.6 | 14.0 | 16.2 | 19.2 | 16.0 | 0.69 |
+| taros6 surface | 18.3 | 11.6 | **11.4** | 15.2 | 40.2 | 46.1 | 16.0 | 1.77 |
+| taros6 stairs | 14.8 | 8.4 | **8.3** | 12.1 | 25.0 | 29.3 | 15.9 | 1.12 |
+| jackal flat | 6.0 | 4.7 | 3.1 | 7.1 | **2.75** | 2.9 | 8.7 | 0.20 |
+| jackal surface | 16.1 | 8.3 | **7.5** | 11.9 | 18.0 | 20.8 | 16.0 | 0.65 |
+| jackal stairs | 7.8 | 6.5 | **6.4** | 9.4 | 9.9 | 12.0 | 13.8 | 0.38 |
 
-So far DPCR + 8 ρ rows beats the float64 Cholesky on every scene; the
-Cholesky factor (0.18–0.61 ms per Newton iteration, fp64 at 1/64 rate on
-the 3090) costs more than DPCR's setup + solve, and exact solves save only
-~1–2 Newton iterations per step. Missing: helhest is done; taros6 (the
-largest systems, up to 258 active rows) and jackal flat / surface are not.
+DPCR + 8 ρ rows beats the float64 Cholesky by 1.6–3.5x on 7 scenes, ties on
+helhest flat and is slightly behind on jackal flat (about 10%, close to the
+noise). The factorization makes the difference.
 
-**Speed up the harness before rerunning** (most of the 30 min is not the
-measurement; the eager rollouts dominate):
-- one rollout per variant shared by `forward_budget` and `forward_time`
-  (each does its own 100-step eager rollout today);
-- build the model once per scene and reuse it across variants;
-- fewer timed states / replays (e.g. 3 states, 50 replays).
-
-**Also worth checking:** a GPU with full-rate fp64 (A100/H100) changes the
-Cholesky numbers a lot; float32 factor + float64 refinement does not work
-here (ε₃₂ · cond > 1).
+**Still open:**
+- A GPU with fast fp64 (A100/H100, 1/2 of the fp32 rate instead of 1/64):
+  could change the conclusion.
+- The factor time with `cholesky_precision="float32"` on the 3090: numerically
+  unusable here, but it shows how much of the cost is the fp64 rate.
+- W = 64: with one world, one SM does the whole factorization.
+- Why Newton stays at or near its cap even with direct solves (finding 2).

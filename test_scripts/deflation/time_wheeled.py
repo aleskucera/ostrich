@@ -29,6 +29,7 @@ import pathlib
 import sys
 
 import hydra
+import newton
 import numpy as np
 import warp as wp
 from omegaconf import OmegaConf
@@ -58,29 +59,69 @@ def variants(base):
     }
 
 
-def wheeled_scene(robot, map_name):
-    """A Scene for engine_dpcr.py, and the yaml's linear config."""
+def world_variation(robot, map_name, num_worlds):
+    """Start pose (x, y, z, yaw) and drive-speed factor of every world. World 0 is the nominal
+    run of dump_wheeled_systems.py; world w > 0 is drawn from its own seed, so it is the same
+    in every batch that contains it (a batch is the first num_worlds worlds):
+
+        flat, stairs   x - U(0, 0.3) m, y + U(-0.3, 0.3) m, yaw U(-15, 15) deg
+        surface        x, y + U(-3, 3) m, any yaw, z from the terrain under the footprint
+        all            speed factor U(0.7, 1)"""
+    surface = map_name == "surface"
+    pts = W.surface_mesh()[0] if surface else None
+    x0, y0 = W.START_XY if surface else (0.0, 0.0)
+    pose, speed = np.zeros((num_worlds, 4)), np.ones(num_worlds)
+    for w in range(num_worlds):
+        dx, dy, yaw = 0.0, 0.0, 0.0
+        if w > 0:
+            u = np.random.default_rng([0, w]).uniform(size=4)
+            if surface:
+                dx, dy, yaw = 6.0 * u[0] - 3.0, 6.0 * u[1] - 3.0, 2.0 * np.pi * u[2] - np.pi
+            else:
+                dx, dy, yaw = -0.3 * u[0], 0.6 * u[1] - 0.3, np.radians(30.0 * u[2] - 15.0)
+            speed[w] = 0.7 + 0.3 * u[3]
+        xy = (x0 + dx, y0 + dy)
+        z = W.surface_spawn_z(robot, pts, xy, yaw) if surface else W.ROBOTS[robot]["rest_z"]
+        pose[w] = (*xy, z, yaw)
+    return pose, speed
+
+
+def wheeled_scene(robot, map_name, num_worlds=1):
+    """A Scene for engine_dpcr.py, and the yaml's linear config. The worlds differ as in
+    world_variation; with one world it is the nominal run."""
     ex_cfg = W.example_config(robot)
     eng = hydra.utils.instantiate(OmegaConf.load(W.CONF_DIR / "engine/ostrich.yaml"))
     overrides = {f.name: getattr(eng, f.name) for f in dataclasses.fields(eng) if f.name not in ("linear", "profiling")}
 
     # Built once per scene and shared by forward_budget and forward_time, as engine_dpcr.py
     # already shares one model across the variants (each rollout starts from model.state()).
-    model = W.build_model(robot, map_name, ex_cfg)[0]
+    model = W.build_model(robot, map_name, ex_cfg, num_worlds)[0]
+    pose, speed = world_variation(robot, map_name, num_worlds)
+    q = model.joint_q.numpy().reshape(num_worlds, -1)        # the root free joint comes first
+    q[:, :3] = pose[:, :3]
+    q[:, 3:7] = np.stack([0 * speed, 0 * speed, np.sin(pose[:, 3] / 2), np.cos(pose[:, 3] / 2)], axis=1)
+    model.joint_q.assign(q.ravel())
+    # Newton's contact buffers are shared by all worlds and do not grow enough with their
+    # number: with the defaults, 16 helhests on the surface overflow the contact buffer and 64
+    # also the mesh contact reducer (max_triangle_pairs slots, no warning), and they sink into
+    # the terrain. Needed per world: <= 185 contacts, <= 17.4k reducer slots.
+    model.collide(model.state(), collision_pipeline=newton.CollisionPipeline(
+        model, broad_phase="explicit", rigid_contact_max=max(1000, 256 * num_worlds),
+        max_triangle_pairs=max(1_000_000, 40_000 * num_worlds)))
     # Only joint_target_vel is written per step; the position targets (TAROS steering)
     # stay at the model default, which must be the "straight ahead" zero of the driver.
     assert not model.control().joint_target_pos.numpy().any()
 
-    def build(num_worlds):
-        assert num_worlds == 1, "the wheeled scenes are built with one world"
+    def build(n):
+        assert n == num_worlds, f"this scene was built with {num_worlds} worlds"
         return model
 
-    driver = W.Driver(robot, model.joint_dof_count, DT)
+    driver = W.Driver(robot, model.joint_dof_count // num_worlds, DT)
     seq = []
     for _ in range(STEPS):
         pos, vel = driver.targets()
         assert not pos.any()
-        seq.append(vel)
+        seq.append((speed[:, None] * vel).astype(np.float32))
     name = f"{robot}_{map_name}"
     scene = Scene(name, f"{robot}, {map_name}", build, DT, STEPS, "joint_target_vel",
                   lambda step, num_dofs: seq[step], grad_dofs=(), engine_overrides=overrides)

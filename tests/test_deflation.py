@@ -20,7 +20,7 @@ LINKS = 3
 TIGHT = dict(max_iters=64, tol=1e-6, atol=1e-8)
 
 
-def build_chain_and_box():
+def build_chain_and_box(num_worlds=1):
     builder = OstrichModelBuilder()
     builder.add_ground_plane()
     no_collision = newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
@@ -40,7 +40,7 @@ def build_chain_and_box():
     builder.add_articulation(joints)
     box = builder.add_body(xform=wp.transform(wp.vec3(3.0, 0.0, 0.2), wp.quat_identity()))
     builder.add_shape_box(box, hx=0.2, hy=0.2, hz=0.2)
-    return builder.finalize_replicated(num_worlds=1, gravity=-9.81, requires_grad=True)
+    return builder.finalize_replicated(num_worlds=num_worlds, gravity=-9.81, requires_grad=True)
 
 
 def make_engine(model, steps, linear, adjoint=AdjointConfig()):
@@ -65,12 +65,12 @@ def rollout(model, engine, steps, buffer=None):
     return states
 
 
-def dense_system(A, b):
-    """Dense float64 A and b of world 0 on the active rows, and the active row indices."""
+def dense_system(A, b, w=0):
+    """Dense float64 A and b of world w on the active rows, and the active row indices."""
     d = A.data
-    J, bidx = d.J_values.numpy()[0], d.constraint_body_idx.numpy()[0]
-    C, minv, Iinv = d.C_values.numpy()[0], d.body_inv_mass.numpy()[0], d.world_inv_inertia.numpy()[0]
-    act = np.nonzero(d.constraint_active_mask.numpy()[0] > 0.0)[0]
+    J, bidx = d.J_values.numpy()[w], d.constraint_body_idx.numpy()[w]
+    C, minv, Iinv = d.C_values.numpy()[w], d.body_inv_mass.numpy()[w], d.world_inv_inertia.numpy()[w]
+    act = np.nonzero(d.constraint_active_mask.numpy()[w] > 0.0)[0]
     Jm = np.zeros((len(act), 6 * d.N_b))
     for r, c in enumerate(act):
         for slot in (0, 1):
@@ -82,7 +82,7 @@ def dense_system(A, b):
         Minv[6 * k:6 * k + 3, 6 * k:6 * k + 3] = minv[k] * np.eye(3)
         Minv[6 * k + 3:6 * k + 6, 6 * k + 3:6 * k + 6] = Iinv[k]
     Ad = Jm @ Minv @ Jm.T + np.diag(C[act].astype(np.float64) + A.regularization)
-    return Ad, b.numpy()[0, act].astype(np.float64), act
+    return Ad, b.numpy()[w, act].astype(np.float64), act
 
 
 class SolveRecorder:

@@ -126,11 +126,12 @@ def surface_mesh():
     return pts, idx
 
 
-def surface_spawn_z(robot, pts):
-    """Highest mesh vertex under the footprint at START_XY, plus the rest height and 2 cm."""
+def surface_spawn_z(robot, pts, xy=START_XY, yaw=0.0):
+    """Highest mesh vertex under the footprint at pose (xy, yaw), plus the rest height and 2 cm."""
     (x0, x1), (y0, y1) = ROBOTS[robot]["footprint"]
-    sel = ((pts[:, 0] >= START_XY[0] + x0) & (pts[:, 0] <= START_XY[0] + x1)
-           & (pts[:, 1] >= START_XY[1] + y0) & (pts[:, 1] <= START_XY[1] + y1))
+    dx, dy = pts[:, 0] - xy[0], pts[:, 1] - xy[1]
+    bx, by = np.cos(yaw) * dx + np.sin(yaw) * dy, -np.sin(yaw) * dx + np.cos(yaw) * dy   # body frame
+    sel = (bx >= x0) & (bx <= x1) & (by >= y0) & (by <= y1)
     return float(pts[sel, 2].max()) + ROBOTS[robot]["rest_z"] + 0.02
 
 
@@ -145,7 +146,7 @@ def add_stairs(builder, cfg, rise, tread, x0, platform, hy):
         )
 
 
-def build_model(robot, map_name, ex_cfg):
+def build_model(robot, map_name, ex_cfg, num_worlds=1):
     friction = float(ex_cfg.friction_coeff)
     k_p, k_d = float(ex_cfg.control.k_p), float(ex_cfg.control.k_d)
     builder = OstrichModelBuilder()
@@ -172,7 +173,7 @@ def build_model(robot, map_name, ex_cfg):
     else:
         create_jackal_model(builder, xform=xform, k_p=k_p, k_d=k_d, friction=friction)
 
-    model = builder.finalize_replicated(num_worlds=1, gravity=-9.81, global_builder=global_builder)
+    model = builder.finalize_replicated(num_worlds=num_worlds, gravity=-9.81, global_builder=global_builder)
     return model, start
 
 
