@@ -322,5 +322,5 @@ instead of 256. It drives about 1.6 m in 2 s.
   guard before any timing.
 - Then time Jacobi PCR, DPCR + 8 ρ rows and Cholesky refine 0 with
   `time_multiworld.py` and add the results to `research_findings.md`.
-- Optional: 1 to 5 modules give n ≈ 140 to 570 with the same robot, terrain
-  and settings, i.e. a scaling curve in n.
+- Done 2026-12-17 at W = 1: scaling curve over 1 to 7 modules
+  (`time_jackal_train.py`; `research_findings.md`, "Scaling with robot size").

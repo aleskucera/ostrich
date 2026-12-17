@@ -3,6 +3,8 @@
 Scene: a velocity-controlled 3-link chain hanging from a fixed pivot next to a box
 resting on the ground, so the system has joint, control and contact rows.
 """
+from types import SimpleNamespace
+
 import newton
 import numpy as np
 import pytest
@@ -11,6 +13,8 @@ from ostrich import JointMode
 from ostrich.core.engine_config import AdjointConfig, LinearSolverConfig, OstrichEngineConfig
 from ostrich.core.logging_config import LoggingConfig
 from ostrich.core.model_builder import OstrichModelBuilder
+from ostrich.optim import RowDeflation
+from ostrich.optim import deflation as deflation_module
 from ostrich.simulation.trajectory_buffer import TrajectoryBuffer
 
 wp.init()
@@ -20,7 +24,7 @@ LINKS = 3
 TIGHT = dict(max_iters=64, tol=1e-6, atol=1e-8)
 
 
-def build_chain_and_box(num_worlds=1):
+def build_chain_and_box(num_worlds=1, stacked=False):
     builder = OstrichModelBuilder()
     builder.add_ground_plane()
     no_collision = newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
@@ -40,6 +44,9 @@ def build_chain_and_box(num_worlds=1):
     builder.add_articulation(joints)
     box = builder.add_body(xform=wp.transform(wp.vec3(3.0, 0.0, 0.2), wp.quat_identity()))
     builder.add_shape_box(box, hx=0.2, hy=0.2, hz=0.2)
+    if stacked:
+        top = builder.add_body(xform=wp.transform(wp.vec3(3.0, 0.0, 0.55), wp.quat_identity()))
+        builder.add_shape_box(top, hx=0.15, hy=0.15, hz=0.15)
     return builder.finalize_replicated(num_worlds=num_worlds, gravity=-9.81, requires_grad=True)
 
 
@@ -196,7 +203,8 @@ def test_rho_rows_are_top_rho_rows(model):
     ref = set(act[np.argsort(-rho)[:k]])
     assert len(ref) == k and np.sort(rho)[-k - 1] < 0.99 * np.sort(rho)[-k], "top k must be unambiguous"
     rows = engine.data.deflation_rows.numpy()[0]
-    assert set(rows[nf:]) == ref
+    assert set(rows[nf:nf + k]) == ref
+    assert np.all(rows[nf + k:] == -1), "padding slots must stay unused"
 
 
 @pytest.mark.parametrize("row_score", ["strength", "rho"])
@@ -323,6 +331,52 @@ def test_global_blocked_matches_loop(model, strength_rows):
     for key, r in results.items():
         for n in ("L", "Linv", "Einv"):
             np.testing.assert_allclose(r[n], loop[n], rtol=1e-4, atol=1e-5, err_msg=f"{key} {n}")
+
+    # the blocked triangular solve with that L, against a float64 solve with the same L
+    df._tile_solve, df.einv_mode = None, "triangular"
+    t = np.random.default_rng(0).normal(size=(1, df.k)).astype(np.float32)
+    s = df._solve_rows(wp.array(t, dtype=wp.float32, device=engine.device)).numpy()[0]
+    L = np.tril(df.L.numpy()[0]).astype(np.float64)
+    np.testing.assert_allclose(L @ (L.T @ s), t[0], atol=1e-4 * np.abs(t).max())
+
+
+def test_padded_size(monkeypatch):
+    """k -> multiple of 8, except where only the padding would not fit into shared memory."""
+    monkeypatch.setattr(deflation_module, "_mathdx_enabled", lambda: True)
+    rtx3090 = SimpleNamespace(is_cuda=True, max_shared_memory_per_block=101376)
+    sizes = {24: 24, 51: 56, 78: 80, 105: 112, 132: 136, 152: 152, 153: 153, 157: 157, 158: 160, 186: 192}
+    assert {k: RowDeflation.padded_size(k, rtx3090) for k in sizes} == sizes
+    assert RowDeflation.padded_size(105, SimpleNamespace(is_cuda=False)) == 105
+
+
+@pytest.mark.parametrize("linear", [dict(deflation="joint_control"), RHO_PIVOTED,
+                                    dict(deflation="joint_control", deflation_strength_rows=4),
+                                    dict(deflation="joint_control", deflation_strength_rows=4,
+                                         deflation_row_score="rho")])
+def test_padding_slots_have_no_effect(model, monkeypatch, linear):
+    """With 5 extra slots forced on any device the slots stay unused and the solves exact."""
+    monkeypatch.setattr(RowDeflation, "padded_size", classmethod(lambda cls, k, device: k + 5))
+    engine = make_engine(model, 10, LinearSolverConfig(**linear, **TIGHT))
+    df = engine.deflation
+    assert df.k == df.num_fixed_rows + df.strength_rows + df.max_pivots + 5
+    rec = SolveRecorder(engine)
+    rollout(model, engine, 10)
+    assert np.all(df.rows.numpy()[:, -5:] == -1)
+    assert max(e for e, _ in rec.records) < 1e-3
+    assert int(df.factor_failure.numpy().max()) == 0
+
+
+def test_k105_matches_dense_solve(model):
+    """k = 105 (4 Jackals) is padded to 112, the largest size whose two k x k tiles fit into
+    the RTX 3090's shared memory."""
+    nf = make_engine(model, 2, LinearSolverConfig(deflation="joint_control")).dims.offset_n
+    engine = make_engine(model, 3, LinearSolverConfig(deflation="rho_pivoted", deflation_max_pivots=105 - nf,
+                                                      deflation_rho_tau=10.0, **TIGHT))
+    assert engine.deflation.k == RowDeflation.padded_size(105, engine.device)
+    rec = SolveRecorder(engine)
+    rollout(model, engine, 3)
+    assert max(e for e, _ in rec.records) < 1e-3
+    assert int(engine.deflation.factor_failure.numpy().max()) == 0
 
 
 def test_einv_mode_from_config(model):

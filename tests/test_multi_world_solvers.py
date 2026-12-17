@@ -68,9 +68,10 @@ def solve_errors(model, linear, block_size=None):
     (dict(deflation="joint_control", deflation_strength_rows=4, deflation_row_score="rho", **TIGHT), None, 1e-3),
     (dict(deflation="joint_control", deflation_strength_rows=4, **TIGHT), None, 1e-3),
     (dict(**RHO_PIVOTED, **TIGHT), None, 1e-3),
+    (dict(deflation="stiffness_from_bodies", **TIGHT), None, 1e-3),
     (dict(solver="cholesky", cholesky_refine_steps=0), None, 1e-4),
     (dict(solver="cholesky", cholesky_refine_steps=0), 8, 1e-4),
-], ids=["dpcr-rho", "dpcr-strength", "rho-pivoted", "cholesky", "cholesky-B8"])
+], ids=["dpcr-rho", "dpcr-strength", "rho-pivoted", "bodies", "cholesky", "cholesky-B8"])
 def test_every_world_matches_its_dense_solve(model, linear, block_size, bound):
     engine, errors, n_act = solve_errors(model, LinearSolverConfig(**linear), block_size)
     assert len(set(n_act[-1])) > 1, "the worlds must have different numbers of active rows"

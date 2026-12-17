@@ -12,7 +12,7 @@ OstrichEngineConfig), on the scenes of engine_scenes.py. Variants:
     DPCR with rho-pivoted       joint/control rows, then contact rows by the rho-pivoted
       Cholesky                  Cholesky (linear.deflation="rho_pivoted", tau 1e2, <= 16 rows)
 
-A triangular variant is reported as None where its tile kernel does not fit (marv, k = 312).
+A triangular variant is reported as None where no triangular solve is available (e.g. on the CPU).
 
 forward_budget   (Fig. 2)  production budget (cap 16): PCR iterations used per Newton solve
                            and per time step, share at the cap, relative residual
@@ -81,8 +81,8 @@ def make_engine(model, scene, linear, differentiable=False, tight=False, profili
 
 
 def make_engine_if_applicable(model, scene, linear, **kwargs):
-    """make_engine, or None where the variant does not apply: triangular E⁻¹ needs the tile
-    solve kernel, which k x k + k floats of shared memory must fit (not marv, k = 312)."""
+    """make_engine, or None where the variant does not apply: triangular E⁻¹ needs a tile
+    solve kernel (CUDA and libmathdx; in blocks from global memory for large k)."""
     try:
         return make_engine(model, scene, linear, **kwargs)
     except ValueError:
@@ -91,11 +91,13 @@ def make_engine_if_applicable(model, scene, linear, **kwargs):
         return None
 
 
-def set_targets(model, control, scene, step, offset=None):
+def set_targets(model, control, scene, step, offset=None, state=None):
     """Write the scene's targets for `step` (plus an optional per-DOF offset) into every world.
-    scene.targets gives those of one world, (num_dofs,), or of each world, (num_worlds, num_dofs)."""
+    scene.targets gives those of one world, (num_dofs,), or of each world, (num_worlds, num_dofs);
+    with scene.feedback it also gets `state`, the state at the start of the step."""
     field = getattr(control, scene.control_field)
-    t = scene.targets(step, model.joint_dof_count // model.world_count)
+    args = (step, model.joint_dof_count // model.world_count)
+    t = scene.targets(*args, state) if scene.feedback else scene.targets(*args)
     if offset is not None:
         t = t + offset
     t = np.broadcast_to(t, (model.world_count, t.shape[-1]))
@@ -114,7 +116,7 @@ def rollout(model, engine, scene, buffer=None, offset=None, on_step=None):
     drive = driver_for(model, scene)
     for i in range(scene.steps):
         drive(i)
-        set_targets(model, control, scene, i, offset)
+        set_targets(model, control, scene, i, offset, state=states[i])
         states[i].clear_forces()
         engine.step(states[i], states[i + 1], control, model.collide(states[i]), scene.dt)
         if buffer is not None:
@@ -191,7 +193,7 @@ def graph_rollout(model, engine, scene, keep=(), after_step=None, step_ms=None):
             for f in STATE_FIELDS:
                 wp.copy(getattr(kept[i], f), getattr(cur, f))
         drive(i)
-        set_targets(model, control, scene, i)
+        set_targets(model, control, scene, i, state=cur)
         wp.capture_launch(capture.graph)
         if step_ms is not None:
             wp.synchronize_device()
@@ -268,6 +270,14 @@ def _end_step_kernel(newton_count: wp.array(dtype=int), counters: wp.array(dtype
     counters[1] = 0
 
 
+@wp.kernel
+def _count_active_kernel(mask: wp.array2d(dtype=float), counters: wp.array(dtype=int), out: wp.array2d(dtype=int)):
+    w, i = wp.tid()
+    s = counters[0]
+    if s < out.shape[0] and mask[w, i] > 0.0:
+        wp.atomic_add(out, s, w, 1)
+
+
 class NewtonSolveRecorder:
     """Wraps engine.cr_solver.solve; records on the GPU, so that a CUDA graph replays it, for
     each Newton solve (the warm-start solves write to a different x and are skipped):
@@ -275,14 +285,16 @@ class NewtonSolveRecorder:
         iters        (steps, n)     linear iterations of the batch; -1 in unused slots
         world_iters  (steps, n, W)  ... after which each world had converged by itself
         res          (steps, n, W)  true relative residual ‖b − A x‖/‖b‖
-        failures     (W,)           solves whose factor failed (DPCR: the world fell back to the
-                                    joint/control rows; Cholesky: not repaired)
+        failures     (W,)           solves whose factor failed (DPCR with strength/rho rows: the
+                                    world fell back to the joint/control rows; DPCR without them
+                                    and Cholesky: not repaired)
 
     and, in end_step (captured after engine.step), for each step:
 
         newton       (steps,)       Newton iterations of the batch
         world_newton (steps, W)     ... after which each world had converged by itself
         step_res     (steps, W)     Newton residual of the iterate the engine accepted
+        active       (steps, W)     n, the active rows of A in the last Newton iteration
 
     The batch runs until its slowest world has converged, so iters >= world_iters and
     newton >= world_newton."""
@@ -300,6 +312,7 @@ class NewtonSolveRecorder:
         self.newton = wp.zeros(steps, dtype=int)
         self.world_newton = wp.zeros((steps, w), dtype=int)
         self.step_res = wp.zeros((steps, w), dtype=float)
+        self.active = wp.zeros((steps, w), dtype=int)
         engine.cr_solver.solve = self
 
     def __call__(self, A, b, x, preconditioner, iters, tol, atol, log=False):
@@ -322,6 +335,8 @@ class NewtonSolveRecorder:
         elif e.deflation is not None and e.deflation.strength_rows > 0:
             # strength_dropped is only written when a world failed (any_failure), else stale
             flag, valid = e.deflation.strength_dropped, e.deflation.any_failure
+        elif e.deflation is not None:
+            flag, valid = e.deflation.factor_failure, self._one
         if flag is not None:
             wp.launch(_count_flag_kernel, dim=b.shape[0], inputs=[flag, valid, self.failures])
 
@@ -330,6 +345,8 @@ class NewtonSolveRecorder:
         wp.launch(_end_step_world_kernel, dim=self.engine.dims.N_w, inputs=[
             d.iter_count, max(nr.backtrack_min_iter, 1), nr.atol**2, d.candidates_res_norm_sq, d.candidates_best_idx,
             self.counters, self.world_newton, self.step_res])
+        mask = d.constr_active_mask.full
+        wp.launch(_count_active_kernel, dim=mask.shape, inputs=[mask, self.counters, self.active])
         wp.launch(_end_step_kernel, dim=1, inputs=[d.iter_count, self.counters, self.newton])
 
 
@@ -342,7 +359,8 @@ def forward_budget(scene_name, num_worlds=1):
     itself (world_iters_mean, world_newton_mean), the relative residual over all worlds and
     solves (world_res_p50, _p90), the accepted Newton residual (step_res_p50, _p90), the
     factor failures over the whole rollout (summed over worlds and solves) and the number of
-    worlds that went non-finite. The rollout is the production CUDA graph."""
+    worlds that went non-finite; the active rows n of A (n_p10, n_p50, n_p90, n_max) and the
+    rows k that DPCR factors (None for the other solvers). The rollout is the production CUDA graph."""
     scene = SCENES[scene_name]
     model, out = scene.build(num_worlds), {}
     for name, linear in VARIANTS.items():
@@ -354,7 +372,7 @@ def forward_budget(scene_name, num_worlds=1):
         graph_rollout(model, engine, scene, after_step=rec.end_step)
         first = int(HELD_OUT * scene.steps)
         its, res, newton_its = rec.iters.numpy()[first:], rec.res.numpy()[first:], rec.newton.numpy()[first:]
-        step_res = rec.step_res.numpy()
+        step_res, n = rec.step_res.numpy(), rec.active.numpy()[first:]
         done = its >= 0
         assert (done.sum(axis=1) == newton_its).all(), "a Newton solve was not recorded"
         r_its, w_res, r_res = its[done], res[done], res[done].max(axis=1)
@@ -369,6 +387,9 @@ def forward_budget(scene_name, num_worlds=1):
                          world_res_p50=float(np.median(w_res)), world_res_p90=float(np.percentile(w_res, 90)),
                          step_res_p50=float(np.median(step_res[first:])),
                          step_res_p90=float(np.percentile(step_res[first:], 90)),
+                         n_p10=float(np.percentile(n, 10)), n_p50=float(np.median(n)),
+                         n_p90=float(np.percentile(n, 90)), n_max=int(n.max()),
+                         k=engine.deflation.k if engine.deflation is not None else None,
                          factor_failures=int(rec.failures.numpy().sum()),
                          nonfinite_worlds=int((~np.isfinite(step_res)).any(axis=0).sum()))
     return out
@@ -427,7 +448,7 @@ def forward_time(scene_name, num_worlds=1, samples=5, replays=20, step_replays=1
         rows = []
         for i in at:
             drive(i)
-            set_targets(model, control, scene, i)
+            set_targets(model, control, scene, i, state=states[i])
             contacts = model.collide(states[i])
             scratch = model.state()
             engine.profiler = prof_off                   # production step: capture_while, no events

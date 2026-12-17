@@ -8,6 +8,8 @@ examples/conf/engine/ostrich.yaml. The variants change only linear.*:
     DPCR + 8 strength rows   joint/control rows + 8 contact rows by strength of connection
     DPCR + 8 rho rows        ... by raw rho = (A_rr - c_r) / c_r
     DPCR, rho-pivoted        joint/control rows + rho-pivoted Cholesky (tau 1e2, <= 16 rows)
+    DPCR + bodies            joint/control rows + the 3 stiffest motions per body
+                             (stiffness-from-bodies)
     Cholesky, refine 0 | 1   direct float64 Cholesky of the active rows of A, with 0 or 1
                              step of iterative refinement (linear.solver = "cholesky")
 
@@ -54,6 +56,7 @@ def variants(base):
         "DPCR + 8 rho rows": r(base, deflation="joint_control", deflation_strength_rows=8,
                                deflation_row_score="rho", deflation_einv="triangular"),
         "DPCR, rho-pivoted": r(base, deflation="rho_pivoted", deflation_einv="triangular"),
+        "DPCR + bodies": r(base, deflation="stiffness_from_bodies", deflation_einv="triangular"),
         "Cholesky, refine 0": r(base, solver="cholesky", cholesky_refine_steps=0),
         "Cholesky, refine 1": r(base, solver="cholesky", cholesky_refine_steps=1),
     }

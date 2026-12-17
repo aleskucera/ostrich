@@ -2,6 +2,7 @@ import numpy as np
 import warp as wp
 from ostrich.constraints import fill_control_constraint_body_idx_kernel
 from ostrich.constraints import fill_joint_constraint_body_idx_kernel
+from ostrich.optim.deflation import RowDeflation
 from ostrich.tiled import TiledSqNorm
 
 from .data_views import ConstraintView
@@ -152,7 +153,7 @@ class EngineData:
         self.deflation_rows = None
         self.deflation_L = None
         if config.linear.deflation != "none":
-            k = dims.offset_n + config.linear.deflation_extra_rows
+            k = RowDeflation.padded_size(dims.offset_n + config.linear.deflation_extra_rows, wp.get_device(device))
             self.deflation_rows = _alloc((k,), wp.int32)
             self.deflation_L = _alloc((k, k), wp.float32)
 

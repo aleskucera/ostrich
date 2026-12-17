@@ -151,7 +151,9 @@ class LinearSolverConfig:
     # the largest Schur-updated stiffness ratio rho_i = (d_i - c_i) / c_i
     # (d = diagonal of the current Schur complement, c = C + regularization)
     # while max rho >= deflation_rho_tau, at most deflation_max_pivots rows.
-    deflation: str = "none"  # "none" | "joint_control" | "rho_pivoted"
+    # "stiffness_from_bodies" = after the joint + control rows, the three stiffest motions
+    # of every body that can touch something are deflated (optim/body_deflation.py).
+    deflation: str = "none"  # "none" | "joint_control" | "rho_pivoted" | "stiffness_from_bodies"
     # Contact rows added to the exactly solved set: the top rows per system by
     # deflation_row_score, "strength" = AMG strength of connection
     # max_{j!=r} |A_rj| / sqrt(A_rr A_jj), or "rho" = raw stiffness ratio
@@ -183,9 +185,9 @@ class LinearSolverConfig:
                 "linear.preconditioner_type must be 'jacobi' | 'per_body_pair', "
                 f"got {self.preconditioner_type!r}"
             )
-        if self.deflation not in ("none", "joint_control", "rho_pivoted"):
+        if self.deflation not in ("none", "joint_control", "rho_pivoted", "stiffness_from_bodies"):
             raise ValueError(
-                "linear.deflation must be 'none' | 'joint_control' | 'rho_pivoted', "
+                "linear.deflation must be 'none' | 'joint_control' | 'rho_pivoted' | 'stiffness_from_bodies', "
                 f"got {self.deflation!r}"
             )
         if self.solver not in ("pcr", "cholesky"):
@@ -208,6 +210,8 @@ class LinearSolverConfig:
             )
         if self.deflation == "rho_pivoted" and self.deflation_strength_rows != 0:
             raise ValueError("linear.deflation_strength_rows must be 0 with deflation='rho_pivoted'")
+        if self.deflation == "stiffness_from_bodies" and self.deflation_strength_rows != 0:
+            raise ValueError("linear.deflation_strength_rows must be 0 with deflation='stiffness_from_bodies'")
         if self.deflation_max_pivots < 0:
             raise ValueError(
                 f"linear.deflation_max_pivots must be >= 0, got {self.deflation_max_pivots}"

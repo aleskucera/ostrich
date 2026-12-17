@@ -1,3 +1,4 @@
+from .body_deflation import BodyDeflation
 from .deflation import DeflatedPCRSolver
 from .deflation import DeflatedSystemOperator
 from .deflation import DeflationPreconditioner
@@ -20,6 +21,7 @@ __all__ = [
     "FullSystemLinearData",
     "JacobiPreconditioner",
     "RowDeflation",
+    "BodyDeflation",
     "DeflatedSystemOperator",
     "DeflationPreconditioner",
     "DeflatedPCRSolver",

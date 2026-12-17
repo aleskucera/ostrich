@@ -29,13 +29,14 @@ from ostrich import SimulationConfig
 try:
     from examples.jackal_train.common import create_jackal_train_model
     from examples.jackal_train.common import JackalTrainConfig
+    from examples.jackal_train.common import train_target_vel
 except ImportError:
     from common import create_jackal_train_model
     from common import JackalTrainConfig
+    from common import train_target_vel
 
 # After common, which makes the examples package importable when run as a script
 from examples.jackal.common import JackalConfig
-from examples.jackal.common import wheel_speeds
 from examples.jackal.control import DRIVE_SPEED
 from examples.jackal.control import MAX_ACCEL
 from examples.jackal.control import MAX_YAW_ACCEL
@@ -46,7 +47,6 @@ CONFIG_PATH = pathlib.Path(__file__).parent.parent.joinpath("conf")
 ASSETS_DIR = pathlib.Path(__file__).parent.parent.joinpath("assets")
 
 YAW_RATE = 0.8  # [rad/s], a 1.25 m turning radius at DRIVE_SPEED
-FOLLOW_GAIN = 2.0  # 1 is the yaw rate of an ideal trailer; more keeps the hitch angles smaller
 
 START_X = 1.5  # first module; the train extends along -x
 
@@ -79,35 +79,15 @@ class JackalTrainControlSimulator(InteractiveSimulator):
         key = self.viewer.is_key_down
         return DRIVE_SPEED * (key("i") - key("k")), YAW_RATE * (key("j") - key("l"))
 
-    def module_twists(self) -> np.ndarray:
-        """(v, yaw_rate) of each module, shape (num_worlds, num_jackals, 2)."""
-        num_worlds = self.simulation_config.num_worlds
-        body_q = self.current_state.body_q.numpy().reshape(num_worlds, -1, 7)
-        q = body_q[:, self.chassis_links]
-        yaw = 2.0 * np.arctan2(q[..., 5], q[..., 6])
-
-        twists = np.tile(self.twist, (num_worlds, self.num_jackals, 1))
-        v = self.twist[0]
-        # Angle at each hitch, from the rear to the front module, wrapped to [-pi, pi)
-        hitch = (yaw[:, :-1] - yaw[:, 1:] + np.pi) % (2.0 * np.pi) - np.pi
-        follow_rate = FOLLOW_GAIN * v / JackalTrainConfig.SPACING * hitch
-        if v >= 0.0:
-            twists[:, 1:, 1] = follow_rate  # the first module leads
-        else:
-            twists[:, :-1, 1] = follow_rate  # the last module leads
-        return twists
-
     @override
     def _run_simulation_segment(self, segment_num: int):
         segment_dt = self.clock.steps_per_segment * self.clock.dt
         max_step = np.array([MAX_ACCEL, MAX_YAW_ACCEL]) * segment_dt
         self.twist += np.clip(self.desired_twist() - self.twist, -max_step, max_step)
 
-        # DOFs: (6 base, 4 wheels) for the first module, (3 hitch, 4 wheels) for the others
-        target_vel = []
-        for world_twists in self.module_twists():
-            for i, twist in enumerate(world_twists):
-                target_vel += [np.zeros(6 if i == 0 else 3), wheel_speeds(*twist)]
+        num_worlds = self.simulation_config.num_worlds
+        body_q = self.current_state.body_q.numpy().reshape(num_worlds, -1, 7)
+        target_vel = [train_target_vel(*self.twist, q) for q in body_q[:, self.chassis_links]]
         self.joint_target_vel.assign(np.concatenate(target_vel))
         super()._run_simulation_segment(segment_num)
 

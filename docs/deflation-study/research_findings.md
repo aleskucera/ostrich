@@ -1361,3 +1361,294 @@ the trajectory. Single run: treat differences below ~10% as ties.
   its higher setup cost worth it at W = 64?
 - Reduce the waiting: a lower PCR cap for DPCR, checked against the Newton residual.
 - A comparison at equal accuracy: time to reach a given Newton residual.
+
+## Scaling with robot size: trains of 1 to 7 Jackals (2026-12-17)
+
+How do the solvers scale when one robot grows? Same robot type, terrain and settings,
+only the number of modules changes. Measured on top of bef7492 (not committed at the
+time of writing), RTX 3090 (cuda:0), one world.
+
+**Setup**
+- `test_scripts/deflation/time_jackal_train.py` (3 repeats). Data:
+  `data/baselines/jackal_train_timing.json`. All numbers are the median of the 3
+  repeats over the last 80 of 100 steps; each solver runs its own rollouts.
+- Scene: the train of `examples/jackal_train` on the surface map (`surface.obj`), front
+  Jackal at (1.5, 0), straight ahead at 1 m/s, with the demo's steering (each module
+  steers towards the one ahead; it reads the state at every step), dt 0.02, 100 steps.
+- Engine: `examples/conf/engine/ostrich.yaml` as in the sections above (Newton cap 16,
+  PCR cap 26, tol = atol = 1e-3, contact reduction `cluster`, no line search), but 512
+  instead of 256 contacts allocated, for every length.
+- **Solvers.** Jacobi PCR: the default. DPCR: only the k joint and control rows are
+  eliminated, **no ρ or strength rows** (unlike the multi-world section). Its float32
+  factor is applied in one of two ways: by triangular solves ("triangular") or as a dense
+  inverse ("explicit"). Cholesky: float64, all n active rows, no refinement, so k = n.
+- **Engine change needed for 6 and 7 Jackals.** The triangular mode needed a k × k tile in
+  shared memory, which on the 3090 ends at k ≈ 157. For larger k it now solves in
+  blocks from global memory (`deflation.py`, `blocked_triangular_solve`; only used when
+  "triangular" is asked for, the default for such k is still "explicit").
+
+**Size of A (n) and of the direct solve (k)** (n from the Jacobi rollouts; the other
+solvers are within 3%):
+
+| Jackals | wheels | n median | p10–p90 | max | k, DPCR (joint + control rows) | k/n | k, Cholesky (= n) |
+|---|---|---|---|---|---|---|---|
+| 1 | 4 | 141 | 126–153 | 162 | 24 | 17% | 140 |
+| 2 | 8 | 249 | 234–261 | 273 | 51 | 20% | 243 |
+| 3 | 12 | 360 | 333–378 | 390 | 78 | 22% | 360 |
+| 4 | 16 | 465 | 441–495 | 513 | 105 | 23% | 453 |
+| 5 | 20 | 576 | 546–604 | 624 | 132 | 23% | 579 |
+| 6 | 24 | 657 | 618–690 | 705 | 159 | 24% | 648 |
+| 7 | 28 | 777 | 744–810 | 837 | 186 | 24% | 778 |
+
+**GPU time, ms per step** (median, range of the 3 repeats; fastest in bold):
+
+| Jackals | Jacobi PCR | DPCR triangular | DPCR explicit | Cholesky |
+|---|---|---|---|---|
+| 1 | 14.9 (14.8–15.0) | 10.7 (10.7–10.8) | **10.5** (10.5–10.5) | 17.3 (17.3–17.3) |
+| 2 | 16.6 (16.5–16.6) | 17.0 (17.0–17.7) | **15.8** (15.7–15.9) | 47.1 (46.8–48.3) |
+| 3 | **17.6** (17.4–17.9) | 22.4 (22.1–22.6) | 19.5 (19.2–19.5) | 89.2 (89.2–89.2) |
+| 4 | **19.2** (19.2–19.2) | 48.1 (48.1–48.5) | 60.6 (60.3–60.9) | 177 (169–181) |
+| 5 | **20.5** (20.3–20.8) | 29.2 (28.8–29.2) | 21.8 (21.7–22.1) | 327 (321–327) |
+| 6 | **22.9** (22.3–24.5) | 55.6 (48.8–57.2) | 35.8 (31.7–36.7) | 455 (393–483) |
+| 7 | **25.9** (24.0–26.1) | 52.2 (52.1–55.4) | 35.6 (33.6–36.6) | 721 (720–722) |
+
+**ms per Newton iteration** (setup = factorization or preconditioner, solve = linear solve):
+
+| Jackals | Jacobi setup | solve | DPCR tri. setup | solve | DPCR expl. setup | solve | Cholesky setup | solve |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0.005 | 0.73 | 0.029 | 0.53 | 0.030 | 0.46 | 0.654 | 0.22 |
+| 2 | 0.005 | 0.75 | 0.105 | 0.75 | 0.148 | 0.66 | 1.606 | 0.37 |
+| 3 | 0.005 | 0.76 | 0.131 | 1.08 | 0.224 | 0.72 | 5.548 | 0.80 |
+| 4 | 0.005 | 0.78 | 1.530 | 0.99 | 2.684 | 0.71 | 9.546 | 1.13 |
+| 5 | 0.005 | 0.79 | 0.112 | 1.32 | 0.145 | 0.66 | 18.341 | 1.71 |
+| 6 | 0.006 | 0.87 | 0.760 | 1.94 | 0.622 | 0.77 | 27.970 | 2.24 |
+| 7 | 0.006 | 0.81 | 0.553 | 1.88 | 0.565 | 0.80 | 44.449 | 3.03 |
+
+**Iterations.** Newton runs to its cap of 16 in every step, with every solver. Linear
+iterations are means per Newton iteration (cap 26), and their sum per time step:
+
+| Jackals | Newton per step (all) | Jacobi lin. it. | DPCR tri. | DPCR expl. | Cholesky | Jacobi at cap | DPCR tri. at cap | DPCR expl. at cap | Jacobi lin. it. per step | DPCR tri. | DPCR expl. |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 16.0 | 23.2 | 8.9 | 8.8 | 1 (direct) | 74% | 2% | 2% | 371 | 143 | 141 |
+| 2 | 16.0 | 24.9 | 11.4 | 11.2 | 1 (direct) | 90% | 3% | 3% | 398 | 182 | 179 |
+| 3 | 16.0 | 25.1 | 12.2 | 12.4 | 1 (direct) | 90% | 6% | 6% | 401 | 196 | 198 |
+| 4 | 16.0 | 25.1 | 12.8 | 12.5 | 1 (direct) | 90% | 9% | 9% | 402 | 205 | 200 |
+| 5 | 16.0 | 25.2 | 13.1 | 13.1 | 1 (direct) | 90% | 12% | 11% | 403 | 210 | 209 |
+| 6 | 16.0 | 25.3 | 13.6 | 13.9 | 1 (direct) | 91% | 15% | 17% | 404 | 218 | 223 |
+| 7 | 16.0 | 25.3 | 13.7 | 13.5 | 1 (direct) | 91% | 18% | 17% | 406 | 220 | 216 |
+
+**Accuracy of the linear solves**, ‖b − A x‖/‖b‖:
+
+| Jackals | Jacobi p50 | p90 | DPCR tri. p50 | p90 | DPCR expl. p50 | p90 | Cholesky p50 | p90 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 5.0e-3 | 1.4e-1 | 3.7e-4 | 9.0e-4 | 3.6e-4 | 8.8e-4 | 1.0e-5 | 1.4e-4 |
+| 2 | 4.0e-2 | 1.6e-1 | 5.0e-4 | 9.2e-4 | 4.8e-4 | 9.1e-4 | 6.4e-6 | 6.3e-5 |
+| 3 | 4.9e-2 | 1.7e-1 | 5.9e-4 | 9.5e-4 | 5.6e-4 | 9.5e-4 | 4.9e-6 | 5.2e-5 |
+| 4 | 5.3e-2 | 1.8e-1 | 6.5e-4 | 9.9e-4 | 6.4e-4 | 9.8e-4 | 3.3e-6 | 4.4e-5 |
+| 5 | 4.6e-2 | 1.9e-1 | 6.9e-4 | 1.3e-3 | 7.0e-4 | 1.1e-3 | 3.2e-6 | 4.0e-5 |
+| 6 | 5.5e-2 | 2.0e-1 | 7.3e-4 | 2.8e-3 | 7.3e-4 | 3.2e-3 | 3.6e-6 | 6.4e-5 |
+| 7 | 5.6e-2 | 2.1e-1 | 7.7e-4 | 3.7e-3 | 7.4e-4 | 3.1e-3 | 1.6e-6 | 4.7e-5 |
+
+**Accuracy of the steps**, Newton residual of the accepted iterate:
+
+| Jackals | Jacobi p50 | p90 | DPCR tri. p50 | p90 | DPCR expl. p50 | p90 | Cholesky p50 | p90 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1.7e-3 | 5.2e-3 | 1.9e-3 | 1.2e-2 | 1.7e-3 | 8.1e-3 | 1.9e-3 | 9.3e-3 |
+| 2 | 2.7e-3 | 8.2e-3 | 3.6e-3 | 1.4e-1 | 3.4e-3 | 1.7e-1 | 3.6e-3 | 1.1e-1 |
+| 3 | 3.7e-3 | 9.1e-3 | 5.8e-3 | 2.3e-1 | 4.4e-3 | 2.1e-1 | 4.5e-3 | 1.9e-1 |
+| 4 | 4.5e-3 | 1.2e-2 | 5.4e-3 | 2.5e-1 | 5.7e-3 | 2.3e-1 | 5.6e-3 | 2.5e-1 |
+| 5 | 5.4e-3 | 2.3e-2 | 6.4e-3 | 3.0e-1 | 7.1e-3 | 3.0e-1 | 8.2e-3 | 2.6e-1 |
+| 6 | 5.7e-3 | 2.3e-2 | 8.2e-3 | 2.9e-1 | 8.6e-3 | 3.5e-1 | 8.1e-3 | 2.7e-1 |
+| 7 | 6.9e-3 | 3.9e-2 | 1.2e-2 | 3.5e-1 | 1.2e-2 | 3.9e-1 | 9.2e-3 | 3.1e-1 |
+
+No factor failures, non-finite states or contact overflows in any run.
+
+**Why accurate linear solves give a worse Newton residual.** Extra runs with 5 Jackals
+(3 repeats, line-search Cholesky 1; separate rollouts, not in the JSON):
+
+| variant | ms/step | linear it. | linear residual p90 | Newton residual p50 | p90 | steps with residual > 0.05 |
+|---|---|---|---|---|---|---|
+| Jacobi, cap 26 (default) | 20.4 | 25.2 | 1.9e-1 | 5.3e-3 | 2.4e-2 | 6% |
+| Jacobi, cap 1000 (converges) | 48.7 | 86.8 | 9.9e-4 | 7.6e-3 | 3.4e-1 | 29% |
+| DPCR explicit, cap 26 | 21.5 | 13.3 | 1.0e-3 | 7.1e-3 | 2.4e-1 | 26% |
+| DPCR explicit, cap 3 | 15.1 | 3.0 | 3.2e-1 | 1.2e-2 | 2.9e-2 | 5% |
+| Jacobi, cap 26 + line search | 28.2 | 25.4 | 1.4e-1 | 1.0e-2 | 1.2e-1 | 21% |
+| DPCR explicit + line search | 30.8 | 15.8 | 7.9e-3 | 9.1e-3 | 4.0e-1 | 31% |
+| Cholesky + line search | 328 | 1 | 4.7e-5 | 7.5e-3 | 1.7e-1 | 18% |
+
+**Findings**
+1. **DPCR is fastest for 1 and 2 Jackals, Jacobi from 3 on.** DPCR explicit stays close
+   at 3 and 5 Jackals (6–11% slower), but is 1.4–1.6× slower at 6 and 7. Jacobi's time
+   hardly grows (14.9 to 25.9 ms for 5.5× the rows) because it is capped: 74–91% of its
+   solves stop at 26 iterations, with a linear residual p90 of 0.14–0.21.
+2. **At equal linear accuracy DPCR is 2.3× faster** (5 Jackals: 21.5 ms against 48.7 ms
+   for a Jacobi PCR that is allowed to converge). Its iterations grow slowly, from 9 to 14.
+   As a *linear* solver it is a good middle ground between speed and accuracy (5 Jackals):
+
+   | solver | time per step | linear error (p90) |
+   |---|---|---|
+   | Jacobi, stopped at 26 | 20.5 ms | 0.19 |
+   | **DPCR explicit** | **21.8 ms** | **0.001** |
+   | Jacobi, allowed to finish (cap 1000) | 48.7 ms | 0.001 |
+   | Cholesky | 327 ms | 0.00004 |
+
+   On these trains this does not carry over to the accuracy of the time step (finding 4).
+   The third row is from the extra runs, where DPCR explicit took 21.5 ms.
+3. **Cholesky does not scale.** From 17 to 721 ms; at 7 Jackals it is 28× slower than
+   Jacobi and 20× slower than DPCR explicit. Its factorization grows like n^2.5 here and is
+   over 90% of the linear-solver time from 5 Jackals on. The fp64 comment of the W = 1
+   section applies (1/64 of the fp32 rate on this GPU).
+4. **More accurate linear solves make the hardest steps worse.** From 2 Jackals on, the
+   Newton residual p90 is 0.11–0.39 for DPCR and Cholesky, against 0.008–0.04 for Jacobi;
+   the medians differ by at most 1.8×. The extra runs show that this comes from stopping
+   early, not from the method: converged Jacobi is as bad as DPCR, and DPCR stopped after
+   3 iterations is as good as Jacobi at p90 (its median is 2.3× worse than Jacobi's). Full
+   Newton steps probably overshoot on these contact problems, and an unfinished solve acts
+   as damping. That explanation is a hypothesis; the engine's line search did not fix it.
+5. **The Newton loop is the bottleneck for accuracy.** It never converges within 16
+   iterations with any solver, so no linear solver can improve the steps by itself.
+6. **Two jumps in DPCR's time come from the implementation, not the method.**
+   - *4 Jackals (k = 105):* setup takes 1.5 (triangular) and 2.7 ms (explicit), but 0.11
+     and 0.15 ms for the larger k = 132. The library's triangular inverse is slow for this size with
+     the 128 threads used: 1.68 ms, against 0.23 ms with 64 threads, and 0.05 ms for
+     k = 104. With 64 threads for the whole factor kernel the step takes 37.7 and
+     34.6 ms instead of 48.1 and 60.6, but the Cholesky part then gets slower (0.78 instead
+     of 0.04 ms), so the two parts need separate thread counts.
+   - *6 and 7 Jackals (k > 157):* the factor no longer fits into shared memory. Setup goes
+     from 0.11–0.15 to 0.55–0.76 ms, and a triangular solve in blocks is slower (explicit is
+     about 1.5× faster per step).
+7. **Explicit is the better mode here**: as accurate as triangular and faster at every length
+   except k = 105. That holds for the joint/control block alone; the dense inverse was inaccurate with
+   ρ rows on MARV (k = 320).
+
+The Newton residual measures how well each step's equations are solved, not the error of
+the trajectory. Times at 6 Jackals scatter more than the others (up to ±10–15%).
+
+**Next steps**
+- Separate thread counts for the Cholesky and the inverse (or padding k to a multiple of
+  8), then re-time 4 Jackals.
+- Find out why full Newton steps fail on the hard steps: residual per Newton iteration,
+  and which rows dominate it. Until then, a lower PCR cap for DPCR is worth testing: cap 3
+  is the fastest variant measured here (15.1 ms).
+- DPCR + 8 ρ rows on the same trains, to compare with the multi-world section.
+
+## Stiffness-from-bodies: body motions as Z₂, without ρ rows (2026-12-17)
+
+Can the stiff modes left after the joint/control elimination be removed without picking
+contact rows, and also when the chassis touches the ground or the robot lies on its back?
+(Wheel vectors miss those cases.) Measured on top of bef7492 (not committed at the time of
+writing), RTX 3090 (cuda:0).
+
+**Method**
+- After eliminating the joint/control rows S, let D = diag(A_F) and J_b the contact rows'
+  Jacobian columns of body b. A stiff mode (large eigenvalue of D^-1/2 A_F D^-1/2) is many
+  contacts pushing a body the same way, so it is close to D⁻¹ J_b t for some motion t of the
+  body. A body has only six independent motions.
+- **Z = [Z₁ | Z₂]**: Z₁ = unit vectors on S as before; Z₂ = [D⁻¹ J_b T_b], T_b = the three
+  stiffest motions of body b (dominant eigenspace of L_bᵀ J_bᵀ D⁻¹ J_b L_b, M_b⁻¹ = L_b L_bᵀ).
+  Z₂ is **not** made of unit vectors: no contact row is solved directly, all stay in PCR.
+- A·Z₂ and ZᵀAZ need only 6 × 6 sums per pair of touching bodies, never A itself.
+- D must be diag(A_F), not diag(A). With diag(A) (six motions, float32, offline) 89–131 of
+  1080 solves needed ≥ 26 iterations, against 27 with diag(A_F) and equally 27 without Z₂.
+- Deflation depends only on span(Z₂), so T_b comes from two steps of subspace iteration
+  (10 µs) instead of a 6 × 6 eigensolver (38 µs).
+
+**Implementation**: `linear.deflation = "stiffness_from_bodies"`
+(`src/ostrich/optim/body_deflation.py`, tests in `tests/test_body_deflation.py`). Columns:
+3 per body with a colliding shape (Helhest 12, Jackal 15, TAROS 21). A world whose small
+Cholesky fails falls back to the joint/control block alone for that solve.
+`adjoint.reuse_deflation_factor` is not supported.
+
+**Coverage of the stiff modes** (offline, float64, 60 systems per scene; mean share of the
+eigenvectors with λ > 1.5 that lies in span(Z₂); range over the scenes):
+
+| scenes | wheel vectors | 3 motions per body | 6 motions per body |
+|---|---|---|---|
+| flat, surface, stairs (9) | 91–100% | 96–100% | 99.8–100% |
+| unusual poses, all but the next two (7) | 0–28% | 99–100% | 99.6–100% |
+| Helhest on its back, tipping (2) | 99.6–99.7% | 99.7% | 100% |
+
+On those two, Helhest still touches the ground with its large wheels only.
+
+**Setup of the in-engine runs**
+- Normal driving: the 9 scenes of `time_wheeled.py` (dt 0.02, 100 steps,
+  `engine/ostrich.yaml`: Newton cap 16, PCR cap 26, tol = atol = 1e-3). Unusual poses: the
+  same robots started upside down ("back"), rolled by 110° ("tip"), or with the chassis on a
+  narrow ridge ("ridge"), on flat ground, one world.
+- DPCR = joint/control rows only; + 8 ρ = the 8 contact rows with the largest raw ρ; + bodies
+  = this method. All with triangular solves. Iterations are means over the last 80 steps.
+- Single runs: small differences in ms are noise.
+
+**One world** (PCR iterations per solve, ms per step; best of the row in bold):
+
+| scene | it. Jacobi | DPCR | + 8 ρ | + bodies | ms Jacobi | DPCR | + 8 ρ | + bodies |
+|---|---|---|---|---|---|---|---|---|
+| helhest flat | 5.2 | 3.5 | 3.2 | **1.1** | **4.4** | 5.4 | 5.6 | 5.7 |
+| helhest surface | 8.5 | 4.6 | **2.0** | 2.5 | 15.9 | 14.9 | **14.0** | 15.4 |
+| helhest stairs | 12.2 | 7.0 | **1.9** | 3.4 | 8.3 | 8.5 | **5.8** | 8.3 |
+| jackal flat | 7.4 | 6.4 | 5.3 | **1.4** | 4.9 | 4.7 | 3.5 | **2.7** |
+| jackal surface | 20.7 | 7.9 | **2.4** | 3.0 | 14.9 | 10.0 | **6.9** | 8.6 |
+| jackal stairs | 19.0 | 10.8 | **4.0** | 5.9 | 6.7 | **3.5** | 5.6 | 5.9 |
+| taros6 flat | 4.2 | 5.1 | 4.7 | **1.5** | **3.8** | 7.3 | 8.1 | 7.5 |
+| taros6 surface | 19.3 | 4.6 | **1.9** | 2.4 | 15.9 | 11.5 | **10.4** | 11.9 |
+| taros6 stairs | 17.2 | 8.2 | 3.0 | **2.9** | 13.5 | 7.9 | **7.2** | 9.3 |
+| helhest back | 5.7 | 3.8 | 2.9 | **1.3** | **4.5** | 5.5 | 5.6 | 5.7 |
+| helhest tip | 6.6 | 3.7 | 2.0 | **1.5** | 4.7 | 5.5 | **4.5** | 5.8 |
+| helhest ridge | 5.5 | 4.1 | **1.7** | 2.0 | **4.7** | 5.7 | 5.0 | 6.6 |
+| jackal back | 5.7 | 3.2 | 1.8 | **1.3** | 2.5 | 3.8 | **2.5** | 2.6 |
+| jackal tip | 6.9 | 3.8 | 1.7 | **1.5** | **3.1** | 3.1 | 3.6 | 3.3 |
+| jackal ridge | 7.2 | 5.5 | **1.8** | 2.4 | 3.2 | 3.9 | **2.3** | 6.1 |
+| taros6 back | 4.0 | 2.4 | 1.4 | **1.0** | **4.0** | 6.0 | 6.0 | 7.0 |
+| taros6 tip | 11.4 | 4.0 | **1.1** | 1.8 | 7.0 | 6.4 | **5.7** | 7.6 |
+| taros6 ridge | 5.8 | 3.0 | 1.7 | **1.5** | **4.5** | 6.8 | 6.1 | 7.2 |
+
+**64 worlds** (iterations are those of the slowest world; helhest, jackal and taros6 flat,
+taros6 surface and the unusual poses were not run):
+
+| scene | it. Jacobi | DPCR | + 8 ρ | + bodies | ms Jacobi | DPCR | + 8 ρ | + bodies |
+|---|---|---|---|---|---|---|---|---|
+| helhest surface | 25.2 | 18.4 | **5.3** | 10.3 | 27.2 | 29.7 | **22.0** | 29.5 |
+| helhest stairs | 22.9 | 19.1 | **6.7** | 10.0 | 18.2 | 20.3 | **13.1** | 19.9 |
+| jackal surface | 25.3 | 23.3 | **20.1** | 21.1 | **20.3** | 25.1 | 23.9 | 31.9 |
+| jackal stairs | 24.9 | **22.3** | 22.7 | 22.6 | **17.2** | 23.3 | 24.5 | 30.3 |
+| taros6 stairs | 25.7 | 21.5 | 14.0 | **12.1** | **18.2** | 31.2 | 28.6 | 31.9 |
+
+**Cost** (µs; setup per Newton iteration, operator = one product with the deflated matrix):
+
+| | DPCR | + 8 ρ | + bodies |
+|---|---|---|---|
+| setup, W = 1 | 31–57 | 56–82 | 70–107 |
+| setup, W = 64 | 68–329 | 124–414 | 147–462 |
+| operator, W = 1 | 15–24 | not measured in the engine | 26–37 |
+
+**Findings**
+1. **It removes the stiff modes in every pose tested**, including those where wheel vectors
+   cover almost nothing.
+2. **Fewer iterations than plain DPCR in all 18 one-world scenes**, and fewer than 8 ρ rows
+   in 10 of 18: mostly flat ground and the unusual poses. ρ rows win on 5 of the 6 surface and
+   stairs scenes. Likely reason: they also remove soft modes (near-identical rows), which body
+   motions are not meant to catch. Not checked in the engine.
+3. **It is not faster.** At one world it beats 8 ρ rows in 3 of 18 scenes and plain DPCR in 4
+   of 18, and is the fastest of the four solvers only on Jackal flat. At 64 worlds it is
+   slower than 8 ρ rows in all 5 scenes. Setup and each iteration cost more, and a solve has a
+   fixed cost: about 0.23 ms per Newton iteration even at 1.1 PCR iterations.
+4. **It is more robust than ρ rows.** One world: no failed factorizations, against 14 with
+   ρ rows (both Jackal flat and stairs), and at most 1.8% of the solves at the PCR cap
+   (ρ rows 3.0%). Jackal stairs at 64 worlds: 95 failed, against about 3,060.
+5. **The accepted Newton residual is not better.** Its p90 is mostly within the spread of the
+   other solvers, but on taros6 surface it is 0.012, against 0.006 for DPCR and 8 ρ rows.
+
+**Consequence for the GNN idea.** For unusual poses the stiff modes are no longer the
+bottleneck: without any learning those scenes need 1.0–2.4 iterations. What remains on
+stairs and surface is probably soft modes, so a learned Z₂ should target those, and has to
+beat this method and 8 ρ rows.
+
+**Next steps**
+- Check finding 2: spectrum of A_F after Z₂ on the stairs and surface systems.
+- Reduce the fixed cost of a PCR solve; it hides the saved iterations for every DPCR variant.
+- Body motions together with a few ρ rows (offline with six motions: Jackal stairs median
+  1 iteration, against 4 and 5 for either alone).
+
+The normal-driving runs can be repeated with `time_wheeled.py` (variant "DPCR + bodies";
+it has no joint/control-only variant). The scripts and recordings of the unusual poses are
+not in the repo.

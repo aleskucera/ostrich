@@ -7,11 +7,13 @@ Jackal of examples/jackal; the hitches are made up.
 """
 
 import newton
+import numpy as np
 import warp as wp
 
 try:
     from examples.jackal.common import add_jackal
     from examples.jackal.common import JackalConfig
+    from examples.jackal.common import wheel_speeds
 except ImportError:
     import pathlib
     import sys
@@ -19,6 +21,7 @@ except ImportError:
     sys.path.append(str(pathlib.Path(__file__).parents[2]))
     from examples.jackal.common import add_jackal
     from examples.jackal.common import JackalConfig
+    from examples.jackal.common import wheel_speeds
 
 
 class JackalTrainConfig:
@@ -27,6 +30,8 @@ class JackalTrainConfig:
     SPACING = 0.55  # distance between the centers of neighbouring modules; a Jackal is 0.46 m long
     HITCH_Z = JackalConfig.WHEEL_Z  # at the height of the wheel axles, in the module's body frame
     DRAWBAR_RADIUS = 0.015  # visual only
+
+    FOLLOW_GAIN = 2.0  # 1 is the yaw rate of an ideal trailer; more keeps the hitch angles smaller
 
 
 def create_jackal_train_model(
@@ -100,6 +105,32 @@ def create_jackal_train_model(
 
     builder.add_articulation(joints, label="jackal_train")
     return chassis_links
+
+
+def train_target_vel(v: float, yaw_rate: float, chassis_q: np.ndarray) -> np.ndarray:
+    """
+    Joint velocity targets of one train. The first module follows the command and each of the
+    others steers towards the one ahead of it; in reverse the last module leads.
+
+    Args:
+        v: Forward velocity [m/s].
+        yaw_rate: Counter-clockwise yaw rate of the leading module [rad/s].
+        chassis_q: Poses of the chassis links, front to back, shape (num_jackals, 7).
+
+    Returns:
+        Targets for all DOFs, in the order given in ``create_jackal_train_model``.
+    """
+    c = JackalTrainConfig
+    yaw = 2.0 * np.arctan2(chassis_q[:, 5], chassis_q[:, 6])
+    # Angle at each hitch, from the rear to the front module, wrapped to [-pi, pi)
+    hitch = (yaw[:-1] - yaw[1:] + np.pi) % (2.0 * np.pi) - np.pi
+    follow = c.FOLLOW_GAIN * v / c.SPACING * hitch
+    yaw_rates = [yaw_rate, *follow] if v >= 0.0 else [*follow, yaw_rate]
+
+    target_vel = []
+    for i, module_yaw_rate in enumerate(yaw_rates):
+        target_vel += [np.zeros(6 if i == 0 else 3), wheel_speeds(v, module_yaw_rate)]
+    return np.concatenate(target_vel)
 
 
 def _add_drawbar(builder: newton.ModelBuilder, chassis: int, hitch: wp.vec3):

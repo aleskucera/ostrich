@@ -150,6 +150,7 @@ def _init_rows_kernel(
 @wp.kernel
 def _select_rows_kernel(
     n_fixed: int,
+    k_c: int,
     score: wp.array(dtype=wp.float32, ndim=2),
     rows: wp.array(dtype=wp.int32, ndim=2),
 ):
@@ -164,7 +165,7 @@ def _select_rows_kernel(
         sj = score[world_idx, j]
         if sj > s or (sj == s and j < r):
             rank += 1
-    if n_fixed + rank < rows.shape[1]:
+    if rank < k_c:
         rows[world_idx, n_fixed + rank] = r
 
 
@@ -507,7 +508,39 @@ def _make_global_blocked_kernels(B: int):
             wp.tile_lower_solve_inplace(lii, rhs)
             wp.tile_store(Linv[w], rhs, offset=(i, c))
 
-    return blocked_cholesky, blocked_lower_inverse
+    @wp.kernel(module="unique", enable_backward=False)
+    def blocked_triangular_solve(
+        L: wp.array(dtype=wp.float32, ndim=3),
+        t: wp.array(dtype=wp.float32, ndim=3),
+        s: wp.array(dtype=wp.float32, ndim=3),
+        nb: int,
+    ):
+        """s = L⁻ᵀ (L⁻¹ t) by forward and back substitution, one block per world. t and s have
+        shape (N_w, k, 1). Reads only the lower triangle of L."""
+        w = wp.tid()
+        for ib in range(nb):                       # L z = t
+            i = ib * B
+            x = wp.tile_load(t[w], shape=(B, 1), offset=(i, 0), storage="shared")
+            for jb in range(ib):
+                l = wp.tile_load(L[w], shape=(B, B), offset=(i, jb * B))
+                zj = wp.tile_load(s[w], shape=(B, 1), offset=(jb * B, 0))
+                wp.tile_matmul(l, zj, x, alpha=-1.0)
+            lii = wp.tile_load(L[w], shape=(B, B), offset=(i, i), storage="shared")
+            wp.tile_lower_solve_inplace(lii, x)
+            wp.tile_store(s[w], x, offset=(i, 0))
+        for kk in range(nb):                       # Lᵀ s = z
+            ib = nb - 1 - kk
+            i = ib * B
+            x = wp.tile_load(s[w], shape=(B, 1), offset=(i, 0), storage="shared")
+            for jb in range(ib + 1, nb):
+                l = wp.tile_load(L[w], shape=(B, B), offset=(jb * B, i))
+                xj = wp.tile_load(s[w], shape=(B, 1), offset=(jb * B, 0))
+                wp.tile_matmul(wp.tile_transpose(l), xj, x, alpha=-1.0)
+            lii = wp.tile_load(L[w], shape=(B, B), offset=(i, i), storage="shared")
+            wp.tile_upper_solve_inplace(wp.tile_transpose(lii), x)
+            wp.tile_store(s[w], x, offset=(i, 0))
+
+    return blocked_cholesky, blocked_lower_inverse, blocked_triangular_solve
 
 
 def _mathdx_enabled() -> bool:
@@ -771,9 +804,10 @@ class RowDeflation:
     `strength_rows` contact rows with the highest `row_score` ("strength": strength
     of connection, "rho": raw stiffness ratio), or up to
     `max_pivots` contact rows chosen by the rho-pivoted Cholesky (DPCR with
-    rho-pivoted Cholesky). A slot of S that is unused (no candidate left, or an
-    inactive row) gets an identity column in E and a zero column in AZ, so E
-    stays SPD and the slot has no effect.
+    rho-pivoted Cholesky), and by the padding slots of `padded_size`, which are never
+    used. A slot of S that is unused (padding, no candidate left, or an inactive row)
+    gets an identity column in E and a zero column in AZ, so E stays SPD and the slot
+    has no effect.
     """
 
     def __init__(self, engine, num_fixed_rows: int, strength_rows: int, regularization: float,
@@ -792,7 +826,7 @@ class RowDeflation:
         self.L = engine.data.deflation_L
         self.k = self.rows.shape[1]
         assert strength_rows == 0 or max_pivots == 0
-        assert self.k == num_fixed_rows + strength_rows + max_pivots and self.k > 0
+        assert self.k >= num_fixed_rows + strength_rows + max_pivots and self.k > 0
 
         shape_k = (dims.N_w, self.k)
         with wp.ScopedDevice(engine.device):
@@ -815,9 +849,10 @@ class RowDeflation:
                 self.best_rho = wp.zeros((dims.N_w, max_pivots), dtype=wp.float32)
                 self.best_idx = wp.zeros((dims.N_w, max_pivots), dtype=wp.int32)
         self._init_factorization(engine.device)
-        if einv_mode == "triangular" and self._tile_solve is None:
+        if einv_mode == "triangular" and self._tile_solve is None and self._blocked_solve is None:
             raise ValueError(f"deflation einv_mode 'triangular' is not available for k = {self.k} on "
-                             f"{engine.device} (needs CUDA, libmathdx and a k x k + k tile in shared memory)")
+                             f"{engine.device} (needs CUDA, libmathdx, and a k x k + k tile in shared memory "
+                             f"or a k that divides into blocks)")
         if einv_mode != "auto":
             self.einv_mode = einv_mode
 
@@ -825,6 +860,21 @@ class RowDeflation:
     # Without it k = 128 on a 64 KB device configures the kernel at the limit, fails, and
     # silently returns a wrong factor.
     _SMEM_MARGIN = 1024
+
+    @classmethod
+    def padded_size(cls, k: int, device) -> int:
+        """Number of slots to allocate for k rows in S: k rounded up to a multiple of 8 where
+        the tile kernels are used. libmathdx can be very slow for other sizes: on an RTX 3090
+        the k = 105 triangular inverse takes 1.68 ms (128 threads), k = 104 takes 0.05 ms.
+        k is kept if only the padding would push the triangular solve out of shared memory
+        (k = 153 ... 157 on the 3090)."""
+        if not (device.is_cuda and _mathdx_enabled()):
+            return k
+        K = -(-k // 8) * 8
+        limit = device.max_shared_memory_per_block - cls._SMEM_MARGIN
+        if 4 * (k * k + k) <= limit < 4 * (K * K + K):
+            return k
+        return K
 
     def _init_factorization(self, device):
         """Chooses how E is factored and inverted, from the shared memory of the device:
@@ -842,7 +892,9 @@ class RowDeflation:
         And how E⁻¹ is applied (`einv_mode`, may also be changed afterwards):
 
             "triangular"    s = L⁻ᵀ (L⁻¹ t), one tile kernel per world (a k x k and a k tile);
-                            works with the L of every factor_mode; E⁻¹ is not built
+                            works with the L of every factor_mode; E⁻¹ is not built. With
+                            "global_blocked" the same substitution runs in B x B tiles from
+                            global memory; only used when einv_mode asks for "triangular"
             "explicit"      s = E⁻¹ t with the dense E⁻¹ = L⁻ᵀ L⁻¹ built by `_factor`
 
         Default "triangular" wherever its kernel fits: forward/back substitution is backward
@@ -855,7 +907,7 @@ class RowDeflation:
         """
         k, f = self.k, 4  # float32
         self.factor_mode, self._nb = "loop", 0
-        self.einv_mode, self._tile_solve = "explicit", None
+        self.einv_mode, self._tile_solve, self._blocked_solve = "explicit", None, None
         limit = device.max_shared_memory_per_block - self._SMEM_MARGIN if device.is_cuda else 0
         if device.is_cuda and _mathdx_enabled():
             if 2 * f * k * k <= limit:
@@ -896,7 +948,8 @@ class RowDeflation:
             self._tile_inverse = {e: _make_tile_inverse_kernel(k, e) for e in (True, False)}
         elif self.factor_mode == "global_blocked":
             self._block_dim = 128
-            self._blocked_cholesky, self._blocked_lower_inverse = _make_global_blocked_kernels(self._block)
+            self._blocked_cholesky, self._blocked_lower_inverse, self._blocked_solve = (
+                _make_global_blocked_kernels(self._block))
         else:
             self._tile_cholesky = _make_tile_cholesky_kernel(k)
             self._tile_lower_inverse, self._tile_einv = _make_tile_blocked_solve_kernels(k, self._nb)
@@ -946,7 +999,8 @@ class RowDeflation:
                     outputs=[self.score], device=dev,
                 )
             if self.strength_rows > 0:
-                wp.launch(_select_rows_kernel, dim=(dims.N_w, dims.N_c), inputs=[self.num_fixed_rows, self.score],
+                wp.launch(_select_rows_kernel, dim=(dims.N_w, dims.N_c),
+                          inputs=[self.num_fixed_rows, self.strength_rows, self.score],
                           outputs=[self.rows], device=dev)
 
         self._build_az()
@@ -1083,10 +1137,16 @@ class RowDeflation:
     def _solve_rows(self, t: wp.array) -> wp.array:
         """Returns s = E⁻¹ t, by triangular solves with L or with the explicit E⁻¹ (einv_mode)."""
         if self.einv_mode == "triangular":
-            if self._tile_solve is None:
-                raise ValueError("einv_mode='triangular' needs the tile solve kernel, unavailable on this device/k")
-            wp.launch_tiled(self._tile_solve, dim=[self.engine.dims.N_w], inputs=[self.L, t], outputs=[self.s],
-                            block_dim=self._block_dim_solve, device=self.engine.device)
+            if self._tile_solve is not None:
+                wp.launch_tiled(self._tile_solve, dim=[self.engine.dims.N_w], inputs=[self.L, t], outputs=[self.s],
+                                block_dim=self._block_dim_solve, device=self.engine.device)
+            elif self._blocked_solve is not None:
+                shape = (self.engine.dims.N_w, self.k, 1)
+                wp.launch_tiled(self._blocked_solve, dim=[self.engine.dims.N_w],
+                                inputs=[self.L, t.reshape(shape), self.s.reshape(shape), self.k // self._block],
+                                block_dim=self._block_dim, device=self.engine.device)
+            else:
+                raise ValueError("einv_mode='triangular' needs a tile solve kernel, unavailable on this device/k")
         else:
             wp.launch(_einv_apply_kernel, dim=(self.engine.dims.N_w, self.k), inputs=[self.Einv, t],
                       outputs=[self.s], device=self.engine.device)

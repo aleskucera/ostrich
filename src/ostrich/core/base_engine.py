@@ -5,6 +5,7 @@ import warp as wp
 from ostrich.collision import build_reducer
 from ostrich.collision.warm_start import ContactWarmStarter
 from ostrich.optim import CholeskyPreconditioner
+from ostrich.optim import BodyDeflation
 from ostrich.optim import DeflatedPCRSolver
 from ostrich.optim import DirectCholesky
 from ostrich.optim import DirectCholeskySolver
@@ -181,7 +182,17 @@ class OstrichEngineBase(SolverBase):
         self.warm_start_preconditioner = self.preconditioner
         self.warm_start_solver = self.cr_solver
         self.deflation = None
-        if self.config.linear.deflation != "none":
+        if self.config.linear.deflation == "stiffness_from_bodies":
+            if self.config.adjoint.reuse_deflation_factor:
+                raise ValueError("adjoint.reuse_deflation_factor is not supported with "
+                                 "linear.deflation='stiffness_from_bodies'")
+            self.deflation = BodyDeflation(
+                self,
+                num_fixed_rows=self.dims.offset_n,
+                regularization=self.config.linear.regularization,
+                einv_mode=self.config.linear.deflation_einv,
+            )
+        elif self.config.linear.deflation != "none":
             self.deflation = RowDeflation(
                 self,
                 num_fixed_rows=self.dims.offset_n,
@@ -193,6 +204,7 @@ class OstrichEngineBase(SolverBase):
                             if self.config.linear.deflation == "rho_pivoted" else 0),
                 rho_tau=self.config.linear.deflation_rho_tau,
             )
+        if self.deflation is not None:
             self.preconditioner = DeflationPreconditioner(
                 self,
                 self.config.linear.regularization,

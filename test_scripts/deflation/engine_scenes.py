@@ -51,6 +51,7 @@ class Scene:
     grad_dofs: tuple                         # control DOFs whose gradients are compared
     engine_overrides: dict = field(default_factory=dict)  # OstrichEngineConfig fields
     make_driver: Callable | None = None      # model -> (step -> None), poses kinematic parts
+    feedback: bool = False                   # targets(step, num_dofs, state), state at the step's start
 
 
 def _terrain_targets(step, num_dofs):
