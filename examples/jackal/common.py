@@ -5,6 +5,7 @@ https://github.com/jackal/jackal/blob/noetic-devel/jackal_description/urdf/jacka
 """
 
 import pathlib
+from collections.abc import Callable
 
 import newton
 import numpy as np
@@ -120,6 +121,40 @@ def create_jackal_model(
     Returns:
         The chassis link and the wheel links, in the order of ``JackalConfig.WHEEL_POSITIONS``.
     """
+    chassis, wheels, joints = add_jackal(
+        builder,
+        xform,
+        lambda chassis: builder.add_joint_free(parent=-1, child=chassis, label="base_joint"),
+        is_visible=is_visible,
+        k_p=k_p,
+        k_d=k_d,
+        friction=friction,
+    )
+    builder.add_articulation(joints, label="jackal")
+    return chassis, wheels
+
+
+def add_jackal(
+    builder: newton.ModelBuilder,
+    xform: wp.transform,
+    add_base_joint: Callable[[int], int],
+    is_visible: bool,
+    k_p: float,
+    k_d: float,
+    friction: float,
+) -> tuple[int, list[int], list[int]]:
+    """
+    Adds the links and joints of a Jackal without grouping them into an articulation, so that
+    it can also be a part of a larger robot (see examples/jackal_train).
+
+    Args:
+        add_base_joint: Adds the joint that carries the given chassis link and returns it.
+
+    The other arguments are those of ``create_jackal_model``.
+
+    Returns:
+        The chassis link, the wheel links, and the joints (the base joint, then the wheels).
+    """
     c = JackalConfig
 
     chassis = builder.add_link(
@@ -146,7 +181,7 @@ def create_jackal_model(
             fender_rot = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), yaw)
             fender_xform = wp.transform(wp.vec3(0.0), fender_rot)
             _add_visual_mesh(builder, chassis, "jackal-fender.stl", fender_xform, c.YELLOW)
-    joints = [builder.add_joint_free(parent=-1, child=chassis, label="base_joint")]
+    joints = [add_base_joint(chassis)]
 
     wheel_shape_xform = wp.transform(wp.vec3(0.0), c.WHEEL_ROT)
     wheels = []
@@ -186,5 +221,4 @@ def create_jackal_model(
         )
         wheels.append(wheel)
 
-    builder.add_articulation(joints, label="jackal")
-    return chassis, wheels
+    return chassis, wheels, joints

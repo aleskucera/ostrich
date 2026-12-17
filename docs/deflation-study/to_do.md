@@ -279,3 +279,48 @@ noise). The factorization makes the difference.
   unusable here, but it shows how much of the cost is the fp64 rate.
 - W = 64: with one world, one SM does the whole factorization.
 - Why Newton stays at or near its cap even with direct solves (finding 2).
+
+## 8. Large scene: a train of 5 Jackal modules (median n > 500)
+
+Wanted: one scene with median n > 500, a joint/control block below 320 rows
+and no engine or friction-model change. The 9 wheeled scenes reach a median n
+of at most 221 (TAROS surface). Prototyped 2026-12-16; since 2026-12-17 the
+robot is a demo, `examples/jackal_train/` (1 to 7 modules, `num_jackals=5`;
+build it here with `create_jackal_train_model`). The table below is from the
+prototype, which drove every module at the same wheel speed. The demo steers
+each module towards the one ahead (otherwise the train jackknifes), lets
+neighbouring modules collide, and uses the Newton settings of `jackal.yaml`
+(12 iterations, line search); its median n at 5 modules is 550–573.
+
+**Robot.** Five Jackal modules (`JackalConfig`: chassis + 4 driven wheels
+each, 20 wheels in total), module spacing 0.55 m, neighbours joined by a
+passive ball joint halfway between them at wheel-axle height. One
+articulation, root free joint on the front module. Inspired by the Genbu robots (Kimura
+and Hirose, IROS 2002: modules with active wheels, passive joints), not a
+copy of them. The hitches couple the modules, so A does not split into
+independent blocks as it would with five separate robots.
+
+**Prototype run.** Surface map, front module at (1.5, 0), 1 m/s wheel speed
+with the Jackal ramp, dt 0.02, 100 steps, W = 1; engine settings of the other
+9 scenes (contact reduction `cluster`) except `contacts.max_per_world` 512
+instead of 256. It drives about 1.6 m in 2 s.
+
+| modules | median n | p10–p90 | joint + control rows | DPCR factor k |
+|---|---|---|---|---|
+| 4 | 453 | 262–482 | 105 | 113 |
+| **5** | **570** | 345–606 | **132** | **140** |
+| 6 | 642–672 | 430–708 | 159 | 167: `triangular` mode does not fit |
+
+**To do:**
+- Add it to `dump_wheeled_systems.py` / `time_wheeled.py` as a tenth scene
+  (with the demo's steering, which reads the state every step), with varied
+  worlds (`world_variation`) like the others. The spawn height is
+  the highest mesh vertex under the whole train, so it drops at the start;
+  check how much of the low end of n comes from that.
+- Size the contact buffers for it (prototype: `rigid_contact_max` 2048 and
+  160k reducer slots per world) and check W = 4, 16, 64 with the overflow
+  guard before any timing.
+- Then time Jacobi PCR, DPCR + 8 ρ rows and Cholesky refine 0 with
+  `time_multiworld.py` and add the results to `research_findings.md`.
+- Optional: 1 to 5 modules give n ≈ 140 to 570 with the same robot, terrain
+  and settings, i.e. a scaling curve in n.

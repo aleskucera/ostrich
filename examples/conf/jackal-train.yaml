@@ -1,0 +1,9 @@
+defaults:
+  - jackal
+  - _self_
+
+num_jackals: 5  # 1 to 7
+
+engine:
+  contacts:
+    max_per_world: 512
