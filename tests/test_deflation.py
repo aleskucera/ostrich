@@ -207,7 +207,86 @@ def test_rho_rows_are_top_rho_rows(model):
     assert np.all(rows[nf + k:] == -1), "padding slots must stay unused"
 
 
-@pytest.mark.parametrize("row_score", ["strength", "rho"])
+KAPORIN = dict(deflation="joint_control", deflation_strength_rows=8, deflation_row_score="kaporin")
+needs_cuda = pytest.mark.skipif(not wp.get_device().is_cuda, reason="the Kaporin search needs a CUDA device")
+
+
+def kaporin_gains(S, c, free):
+    """−Σ_b log(1 − s_rb²) of every free row r of the current Schur complement S; −1 for the
+    rows that may not be picked."""
+    d = np.where(free, np.diag(S), 1.0)
+    s2 = np.minimum(S ** 2 / np.outer(d, d), 1.0 - 1e-7) * np.outer(free, free)
+    np.fill_diagonal(s2, 0.0)
+    return np.where(free & (d >= (1.0 + deflation_module.KAPORIN_MIN_RHO) * c), -np.log1p(-s2).sum(axis=1), -1.0)
+
+
+def log_kaporin(S, free):
+    """log K = −log det of the free block of S, scaled to a unit diagonal."""
+    F = np.nonzero(free)[0]
+    d = np.sqrt(np.diag(S)[F])
+    return -np.linalg.slogdet(S[np.ix_(F, F)] / np.outer(d, d))[1]
+
+
+@needs_cuda
+@pytest.mark.parametrize("block_dim", [256, 4])
+def test_kaporin_picks_are_greedy(model, monkeypatch, block_dim):
+    """Every pick has the largest gain of the current float64 Schur complement (up to float32
+    ties), the gain is the exact drop of log K, and the extended L is the factor of A_SS. With
+    4 threads each thread handles several rows, as with more than 256 active contact rows."""
+    monkeypatch.setattr(deflation_module, "KAPORIN_BLOCK_DIM", block_dim)
+    engine = make_engine(model, 10, LinearSolverConfig(**KAPORIN))
+    rollout(model, engine, 10)
+    engine.preconditioner.update()
+    df, nf = engine.deflation, engine.dims.offset_n
+    S, _, act = dense_system(engine.A_op, engine.data.rhs)
+    A = S.copy()
+    c = engine.data.C_values.full.numpy()[0, act].astype(np.float64) + engine.A_op.regularization
+    free = np.ones(len(act), dtype=bool)
+
+    def eliminate(p):
+        S[:] = S - np.outer(S[:, p], S[p]) / S[p, p]
+        free[p] = False
+
+    for p in np.nonzero(act < nf)[0]:
+        eliminate(p)
+    assert free.sum() > block_dim or block_dim == 256
+    rows = df.rows.numpy()[0]
+    picked = [int(np.searchsorted(act, r)) for r in rows[nf:] if r >= 0]
+    assert len(picked) > 1 and np.all(rows[nf + len(picked):] == -1)
+    for p in picked:
+        gains, before = kaporin_gains(S, c, free), log_kaporin(S, free)
+        assert gains[p] > 0 and gains[p] >= gains.max() * (1 - 1e-3)
+        gain = gains[p]
+        eliminate(p)
+        np.testing.assert_allclose(before - log_kaporin(S, free), gain, rtol=1e-4, atol=1e-6)
+    if len(picked) < df.strength_rows:
+        assert kaporin_gains(S, c, free).max() < 1e-3, "stopped although a row still has a gain"
+
+    mask = engine.data.constr_active_mask.full.numpy()[0]
+    used = (rows >= 0) & (mask[np.maximum(rows, 0)] > 0)
+    pos = np.searchsorted(act, rows[used])
+    L = np.tril(df.L.numpy()[0].astype(np.float64))[np.ix_(used, used)]
+    np.testing.assert_allclose(L @ L.T, A[np.ix_(pos, pos)], rtol=1e-3, atol=1e-5)
+
+
+@needs_cuda
+def test_kaporin_matches_dense_solve(model):
+    engine = make_engine(model, 10, LinearSolverConfig(**KAPORIN, **TIGHT))
+    rec = SolveRecorder(engine)
+    rollout(model, engine, 10)
+    errors = np.array([e for e, _ in rec.records])
+    assert any(n > 0 for _, n in rec.records), "scene must produce contact rows"
+    assert errors.max() < 1e-3, f"max rel. error vs dense solve {errors.max():.1e}"
+    assert int(engine.deflation.factor_failure.numpy().max()) == 0
+
+
+def test_kaporin_needs_cuda():
+    with wp.ScopedDevice("cpu"):
+        with pytest.raises(ValueError, match="needs a CUDA device"):
+            make_engine(build_chain_and_box(), 2, LinearSolverConfig(**KAPORIN))
+
+
+@pytest.mark.parametrize("row_score", ["strength", "rho", pytest.param("kaporin", marks=needs_cuda)])
 def test_strength_rows_are_active_contact_rows(model, row_score):
     engine = make_engine(model, 10, LinearSolverConfig(deflation="joint_control", deflation_strength_rows=4,
                                                        deflation_row_score=row_score))
@@ -352,7 +431,8 @@ def test_padded_size(monkeypatch):
 @pytest.mark.parametrize("linear", [dict(deflation="joint_control"), RHO_PIVOTED,
                                     dict(deflation="joint_control", deflation_strength_rows=4),
                                     dict(deflation="joint_control", deflation_strength_rows=4,
-                                         deflation_row_score="rho")])
+                                         deflation_row_score="rho"),
+                                    pytest.param(KAPORIN, marks=needs_cuda)])
 def test_padding_slots_have_no_effect(model, monkeypatch, linear):
     """With 5 extra slots forced on any device the slots stay unused and the solves exact."""
     monkeypatch.setattr(RowDeflation, "padded_size", classmethod(lambda cls, k, device: k + 5))
@@ -396,7 +476,8 @@ def test_einv_mode_from_config(model):
 
 @pytest.mark.skipif(not wp.get_device("cuda:0").is_cuda if wp.get_cuda_device_count() else True,
                     reason="needs a CUDA device")
-@pytest.mark.parametrize("linear", [dict(deflation="joint_control", deflation_strength_rows=4), RHO_PIVOTED])
+@pytest.mark.parametrize("linear", [dict(deflation="joint_control", deflation_strength_rows=4), RHO_PIVOTED,
+                                    KAPORIN])
 def test_step_under_graph_capture(model, linear):
     engine = make_engine(model, 2, LinearSolverConfig(**linear))
     state_in, state_out = model.state(), model.state()
@@ -423,7 +504,8 @@ def _backward(engine, buffer, steps, vel_seed):
 
 
 @pytest.mark.parametrize("reuse", [False, True])
-@pytest.mark.parametrize("linear", [dict(deflation="joint_control"), RHO_PIVOTED])
+@pytest.mark.parametrize("linear", [dict(deflation="joint_control"), RHO_PIVOTED,
+                                    pytest.param(KAPORIN, marks=needs_cuda)])
 def test_adjoint_matches_dense_adjoint(model, reuse, linear):
     """The DPCR adjoint gradient equals the gradient with dense adjoint solves; reusing the
     forward factor stays close (it is one Newton update stale)."""

@@ -89,7 +89,7 @@ Partial evidence (2026-12-10, wheeled DPCR runs
 diagonals perform about the same, except Jackal on stairs, where diag(A)
 hits the cap twice as often (11% vs 6%).
 
-## 4. Strength rows can make A_SS singular (hotfix in place, fix properly)
+## 4. Strength and ρ rows can make A_SS singular (fixes in the engine, not the fastest option)
 
 Found 2026-12-01 on the tracked MARV (`engine_scenes.py`, 48 track capsules
 on FIXED track joints, k = 312 + 8). "DPCR + 8 rows" failed: the float32
@@ -121,27 +121,35 @@ refactored with the joint/control rows only (= plain DPCR), via
 `wp.capture_if`, so it costs nothing when no factor fails. Terrain: 0
 fallbacks (bit-identical); tracked MARV: 25 fallbacks in 50 steps, no NaN.
 `strength_dropped` records which worlds fell back. No unit test forces the
-fallback yet.
+fallback of the strength or ρ rows yet.
 
 Also seen: where it does not fail, "+ 8 rows" is worse than plain DPCR on
 the tracked MARV (median relative residual 1e-2 vs 2e-4; p90 0.36 vs 0.02):
 nearly dependent strength rows that pass the factorization still make E
 badly conditioned.
 
+Update 2026-12-22 (`research_findings.md`, "In-engine row selection by ρ" and
+the last section). Two selection rules in the engine work on the Schur
+complement, accept no row whose pivot is close to c, and need no fallback:
+- `deflation = "rho_pivoted"` (2026-12-10): pivots ≥ (1 + τ)·c_p. No failed
+  factor on the 9 wheeled scenes at W = 1, but more iterations and a higher
+  setup cost than ρ top-8.
+- `deflation_row_score = "kaporin"` (2026-12-22, CUDA only): no failed factor
+  caused by the row selection on the 9 scenes at W = 1 and 64, but 1.1–1.9x
+  slower per step than ρ top-8.
+
+The fastest rules, ρ top-8 and top-16, still rely on the fallback. On Jackal at
+W = 64 it was used 7,772 times (flat) and 3,126 times (stairs) with 8 rows, and
+14,030 and 6,361 times with 16.
+
 To do:
-- Fix it in the source instead of falling back: e.g. a selection rule that
-  works on the Schur complement (pivoted / rank-revealing Cholesky of A_SS
-  that skips a strength row whose pivot is below tol · E_jj, keeping it in F),
-  or a cap on contact rows per rigid cluster. The pivot test is also the
-  natural fix for the bad conditioning above.
+- Make ρ top-k itself safe at little cost, e.g. skip a row whose pivot is
+  close to c during the factorization instead of dropping all k rows, or cap
+  the contact rows per rigid cluster.
+- Try `rho_pivoted` and `kaporin` on the tracked MARV, where the problem was
+  found (no such run is recorded).
 - Consider reducing duplicate contacts at the source (two end contacts of a
   capsule line contact give the same friction row along the axis).
-- Candidate fix, tested offline only: pivoted selection by the
-  Schur-updated stiffness ratio (§4, `sec:z-rho`). It is a pivoted
-  Cholesky that never accepts a pivot below (1 + τ)·c_p, so it skips
-  dependent rows by construction; on the wheeled systems it kept the
-  scaled A_SS at cond ~1e2–1e5 instead of up to 4e7. Not yet tried on the
-  MARV or in the engine.
 - Add a test that forces the fallback (two duplicate contact rows).
 - In the write-up (§4.2): the strength rule's 2x2 argument holds in exact
   arithmetic; in float32 it needs a guard against (near-)dependent rows.

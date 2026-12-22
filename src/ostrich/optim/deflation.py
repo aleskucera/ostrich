@@ -797,12 +797,185 @@ def _pivot_column_kernel(
     Y[world_idx, slot, i] = l
 
 
+@wp.kernel(enable_backward=False)
+def _active_contact_rows_kernel(
+    first_candidate: int,
+    constraint_active_mask: wp.array(dtype=wp.float32, ndim=2),
+    n_active: wp.array(dtype=wp.int32),
+    active_rows: wp.array(dtype=wp.int32, ndim=2),
+):
+    """active_rows[0:n_active] = the active contact rows in ascending order."""
+    world_idx, a = wp.tid()
+    i = first_candidate + a
+    if constraint_active_mask[world_idx, i] == 0.0:
+        return
+    rank = int(0)
+    for j in range(first_candidate, i):
+        if constraint_active_mask[world_idx, j] > 0.0:
+            rank += 1
+    active_rows[world_idx, rank] = i
+    wp.atomic_max(n_active, world_idx, rank + 1)
+
+
+# Threads per row of G in _schur_block_kernel; each handles every SCHUR_BLOCK_THREADS-th column.
+# One thread per allocated pair would be 38M threads at 64 worlds, nearly all of them idle.
+SCHUR_BLOCK_THREADS = 16
+
+
+@wp.kernel(enable_backward=False)
+def _schur_block_kernel(
+    n_fixed: int,
+    n_active: wp.array(dtype=wp.int32),
+    active_rows: wp.array(dtype=wp.int32, ndim=2),
+    J_values: wp.array(dtype=wp.spatial_vector, ndim=3),
+    constraint_body_idx: wp.array(dtype=wp.int32, ndim=3),
+    body_inv_mass: wp.array(dtype=wp.float32, ndim=2),
+    world_inv_inertia: wp.array(dtype=wp.mat33, ndim=2),
+    Y: wp.array(dtype=wp.float32, ndim=3),
+    G: wp.array(dtype=wp.float32, ndim=3),
+):
+    """G[a, b] = (A_F)[active_rows[a], active_rows[b]] for a != b, with the joint/control rows
+    eliminated: A_ij − Σ_c Y[c, i] Y[c, j]. The diagonal is not written (see schur_d)."""
+    world_idx, a, offset = wp.tid()
+    if a >= n_active[world_idx]:
+        return
+    i = active_rows[world_idx, a]
+    for b in range(offset, a, SCHUR_BLOCK_THREADS):
+        j = active_rows[world_idx, b]
+        v = _row_coupling(world_idx, i, j, J_values, constraint_body_idx, body_inv_mass, world_inv_inertia)
+        for c in range(n_fixed):
+            v -= Y[world_idx, c, i] * Y[world_idx, c, j]
+        G[world_idx, a, b] = v
+        G[world_idx, b, a] = v
+
+
+# Greedy Kaporin search of one world by one thread block (CUDA only). Row a of G belongs to
+# thread a % T, which reads and writes only G[:, a]; G[b, a] of all threads are contiguous.
+# d[a] = current Schur diagonal, -1 once a is picked; col = pivot column l of the last pick.
+# G[p, a] is not changed any more after the round that picks p (col[p] = 0 from then on), so
+# the entries of L between two picks are read back from G.
+_KAPORIN_SEARCH_SNIPPET = """
+    __shared__ float d[@CAP@], c[@CAP@], col[@CAP@];
+    __shared__ unsigned long long best;
+    const int N = n_active.data[w];
+    const int T = blockDim.x;
+    float* g = wp::address(G, w, 0, 0);
+    const int* row = wp::address(active_rows, w, 0);
+
+    for (int a = t; a < N; a += T) {
+        c[a] = *wp::address(C_values, w, row[a]) + regularization;
+        d[a] = fmaxf(*wp::address(schur_d, w, row[a]), c[a]);
+    }
+    int p = -1;
+    for (int m = 0; m < max_rows; ++m) {
+        if (t == 0) best = 0ull;
+        __syncthreads();
+        for (int a = t; a < N; a += T) {
+            if (d[a] < 0.f) continue;
+            // gain = -sum_b log(1 - s_ab^2); the log is taken of 4 factors at a time
+            float gain = 0.f, prod = 1.f;
+            int count = 0;
+            for (int b = 0; b < N; ++b) {
+                float v = g[b * @CAP@ + a];
+                if (p >= 0) {
+                    v -= col[a] * col[b];
+                    g[b * @CAP@ + a] = v;
+                }
+                if (b == a || d[b] < 0.f) continue;
+                prod *= 1.f - fminf(v / d[a] * (v / d[b]), 0.9999999f);
+                if (++count == 4) { gain -= logf(prod); prod = 1.f; count = 0; }
+            }
+            gain -= logf(prod);
+            if (gain > 0.f && d[a] >= (1.f + min_rho) * c[a])
+                atomicMax(&best, ((unsigned long long)__float_as_uint(gain) << 32) | (unsigned)(N - a));
+        }
+        __syncthreads();
+        if (best == 0ull) break;
+        p = N - (int)(best & 0xffffffffull);
+        const float l_pp = sqrtf(d[p]);
+        __syncthreads();
+        if (t == p % T) {
+            const int slot = n_fixed + m;
+            for (int k = 0; k < n_fixed; ++k) *wp::address(L, w, slot, k) = *wp::address(Y, w, k, row[p]);
+            for (int k = 0; k < m; ++k)
+                *wp::address(L, w, slot, n_fixed + k) =
+                    g[picked.data[w * max_rows + k] * @CAP@ + p] / *wp::address(L, w, n_fixed + k, n_fixed + k);
+            *wp::address(L, w, slot, slot) = l_pp;
+            *wp::address(rows, w, slot) = row[p];
+            picked.data[w * max_rows + m] = p;
+        }
+        for (int a = t; a < N; a += T) {
+            col[a] = (d[a] < 0.f || a == p) ? 0.f : g[p * @CAP@ + a] / l_pp;
+        }
+        __syncthreads();
+        for (int a = t; a < N; a += T) {
+            if (a == p) d[a] = -1.f;
+            else if (d[a] >= 0.f) d[a] = fmaxf(d[a] - col[a] * col[a], c[a]);
+        }
+        __syncthreads();
+    }
+"""
+
+# A row is picked only while its Schur diagonal d >= (1 + KAPORIN_MIN_RHO) c. A row with d = c
+# is coupled to nothing that is left, and the bound keeps every pivot positive.
+KAPORIN_MIN_RHO = 1.0e-3
+# Threads per world of the search.
+KAPORIN_BLOCK_DIM = 256
+
+
+def _make_kaporin_search_kernel(cap: int):
+    """Kernel of the greedy Kaporin search for up to `cap` candidate rows; see
+    RowDeflation._select_kaporin_rows."""
+
+    @wp.func_native(_KAPORIN_SEARCH_SNIPPET.replace("@CAP@", str(cap)))
+    def kaporin_search_native(
+        w: int,
+        t: int,
+        n_fixed: int,
+        max_rows: int,
+        min_rho: float,
+        regularization: float,
+        n_active: wp.array(dtype=wp.int32),
+        active_rows: wp.array(dtype=wp.int32, ndim=2),
+        C_values: wp.array(dtype=wp.float32, ndim=2),
+        schur_d: wp.array(dtype=wp.float32, ndim=2),
+        Y: wp.array(dtype=wp.float32, ndim=3),
+        G: wp.array(dtype=wp.float32, ndim=3),
+        picked: wp.array(dtype=wp.int32, ndim=2),
+        rows: wp.array(dtype=wp.int32, ndim=2),
+        L: wp.array(dtype=wp.float32, ndim=3),
+    ): ...
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def kaporin_search(
+        n_fixed: int,
+        max_rows: int,
+        min_rho: float,
+        regularization: float,
+        n_active: wp.array(dtype=wp.int32),
+        active_rows: wp.array(dtype=wp.int32, ndim=2),
+        C_values: wp.array(dtype=wp.float32, ndim=2),
+        schur_d: wp.array(dtype=wp.float32, ndim=2),
+        Y: wp.array(dtype=wp.float32, ndim=3),
+        G: wp.array(dtype=wp.float32, ndim=3),
+        picked: wp.array(dtype=wp.int32, ndim=2),
+        rows: wp.array(dtype=wp.int32, ndim=2),
+        L: wp.array(dtype=wp.float32, ndim=3),
+    ):
+        w, t = wp.tid()
+        kaporin_search_native(w, t, n_fixed, max_rows, min_rho, regularization, n_active, active_rows, C_values,
+                              schur_d, Y, G, picked, rows, L)
+
+    return kaporin_search
+
+
 class RowDeflation:
     """Shared state of unit-vector deflation on the row set S.
 
     S = the first `num_fixed_rows` rows (joint + control) followed by either the
     `strength_rows` contact rows with the highest `row_score` ("strength": strength
-    of connection, "rho": raw stiffness ratio), or up to
+    of connection, "rho": raw stiffness ratio) or chosen one by one by the greedy Kaporin
+    search ("kaporin", CUDA only), or up to
     `max_pivots` contact rows chosen by the rho-pivoted Cholesky (DPCR with
     rho-pivoted Cholesky), and by the padding slots of `padded_size`, which are never
     used. A slot of S that is unused (padding, no candidate left, or an inactive row)
@@ -820,6 +993,10 @@ class RowDeflation:
         self.max_pivots = max_pivots
         self.rho_tau = rho_tau
         self.regularization = regularization
+
+        self.kaporin = row_score == "kaporin" and strength_rows > 0
+        if self.kaporin and not engine.device.is_cuda:
+            raise ValueError(f"linear.deflation_row_score='kaporin' needs a CUDA device, got {engine.device}")
 
         dims = engine.dims
         self.rows = engine.data.deflation_rows
@@ -844,8 +1021,16 @@ class RowDeflation:
             self.any_failure = wp.zeros((1,), dtype=wp.int32)
             # 1 for a world whose strength rows were dropped in the last refactor (see update)
             self.strength_dropped = wp.zeros((dims.N_w,), dtype=wp.int32)
-            if max_pivots > 0:
+            if max_pivots > 0 or self.kaporin:
                 self.schur_d = wp.zeros((dims.N_w, dims.N_c), dtype=wp.float32)
+            if self.kaporin:
+                cap = dims.N_c - num_fixed_rows
+                self.n_active = wp.zeros((dims.N_w,), dtype=wp.int32)
+                self.active_rows = wp.zeros((dims.N_w, cap), dtype=wp.int32)
+                self.G = wp.zeros((dims.N_w, cap, cap), dtype=wp.float32)
+                self.picked = wp.zeros((dims.N_w, strength_rows), dtype=wp.int32)
+                self._kaporin_search = _make_kaporin_search_kernel(cap)
+            if max_pivots > 0:
                 self.best_rho = wp.zeros((dims.N_w, max_pivots), dtype=wp.float32)
                 self.best_idx = wp.zeros((dims.N_w, max_pivots), dtype=wp.int32)
         self._init_factorization(engine.device)
@@ -970,8 +1155,8 @@ class RowDeflation:
 
         refactor=False keeps S and the factor currently in EngineData (e.g. loaded
         from the TrajectoryBuffer) and only rebuilds AZ, L⁻¹ (and E⁻¹) from that factor.
-        With max_pivots > 0 the joint/control rows are factored first and the pivots
-        extend that factor row by row (`_select_pivots`).
+        With max_pivots > 0 or the Kaporin search the joint/control rows are factored first
+        and the pivots extend that factor row by row (`_select_pivots`, `_select_kaporin_rows`).
         The factor, L⁻¹ and E⁻¹ come from `_factor` (see `_init_factorization`);
         E⁻¹ is built and applied as a dense product only with einv_mode "explicit".
         """
@@ -990,7 +1175,7 @@ class RowDeflation:
                 wp.launch(_rho_score_kernel, dim=(dims.N_w, dims.N_c),
                           inputs=[self.num_fixed_rows, mask, C, self.regularization, self.diag],
                           outputs=[self.score], device=dev)
-            elif self.strength_rows > 0:
+            elif self.strength_rows > 0 and self.row_score == "strength":
                 wp.launch(_init_selection_kernel, dim=(dims.N_w, dims.N_c), inputs=[self.num_fixed_rows, mask],
                           outputs=[self.score], device=dev)
                 wp.launch(
@@ -998,7 +1183,7 @@ class RowDeflation:
                     inputs=[self.num_fixed_rows, J, bidx, mask, minv, Iinv, self.diag],
                     outputs=[self.score], device=dev,
                 )
-            if self.strength_rows > 0:
+            if self.strength_rows > 0 and not self.kaporin:
                 wp.launch(_select_rows_kernel, dim=(dims.N_w, dims.N_c),
                           inputs=[self.num_fixed_rows, self.strength_rows, self.score],
                           outputs=[self.rows], device=dev)
@@ -1008,7 +1193,10 @@ class RowDeflation:
         if refactor and self.max_pivots > 0:
             self._select_pivots()
             self._factor(False)  # L⁻¹ (and E⁻¹) of the extended factor
-        if refactor and self.strength_rows > 0:
+        if refactor and self.kaporin:
+            self._select_kaporin_rows()
+            self._factor(False)
+        elif refactor and self.strength_rows > 0:
             # Hotfix (2026-12-01, docs/deflation-study/to_do.md item 4): strength rows can make
             # A_SS singular in float32 although each is fine alone (e.g. more than 6 contact rows
             # on a robot that the joint/control rows make one rigid body). A world whose factor
@@ -1046,6 +1234,39 @@ class RowDeflation:
             wp.launch(_pivot_column_kernel, dim=(dims.N_w, dims.N_c),
                       inputs=[m, nf + m, self.best_idx, J, bidx, mask, C, minv, Iinv, self.regularization],
                       outputs=[self.rows, self.in_S, self.schur_d, self.AZt, self.Y, self.L], device=dev)
+
+    def _select_kaporin_rows(self):
+        """Greedy Kaporin row search on top of the joint/control factor in L / L⁻¹.
+
+        Of the Jacobi-scaled Schur complement B of the contact rows that are left (unit
+        diagonal), log K(B) = −log det B = Σ (λ − 1 − log λ) penalises stiff and soft modes
+        alike. Eliminating row r and rescaling lowers it by exactly
+        −Σ_b log(1 − s_rb²), s_rb = G_rb / sqrt(d_r d_b). Each round picks the active contact
+        row with the largest gain and updates G and d, until strength_rows rows are picked or
+        no row with d >= (1 + KAPORIN_MIN_RHO) c has a gain.
+
+        The search is a pivoted Cholesky, so it writes the rows of L of its picks; they need
+        no factorization, which could break down in float32. Costs n² work per pick and
+        4 (N_c − n_fixed)² bytes per world for G. Leaves rows, in_S, AZt and L for the
+        extended S; L⁻¹ is stale."""
+        dims, dev = self.engine.dims, self.engine.device
+        J, bidx, mask, C, minv, Iinv = self._system_inputs()
+        nf, cap = self.num_fixed_rows, self.active_rows.shape[1]
+        wp.launch(_linv_az_kernel, dim=(dims.N_w, self.k, dims.N_c), inputs=[self.in_S, self.Linv, self.AZt],
+                  outputs=[self.Y], device=dev)
+        wp.launch(_schur_diag_kernel, dim=(dims.N_w, dims.N_c), inputs=[mask, self.in_S, self.diag, self.Y],
+                  outputs=[self.schur_d], device=dev)
+        self.n_active.zero_()
+        wp.launch(_active_contact_rows_kernel, dim=(dims.N_w, cap), inputs=[nf, mask],
+                  outputs=[self.n_active, self.active_rows], device=dev)
+        wp.launch(_schur_block_kernel, dim=(dims.N_w, cap, SCHUR_BLOCK_THREADS),
+                  inputs=[nf, self.n_active, self.active_rows, J, bidx, minv, Iinv, self.Y],
+                  outputs=[self.G], device=dev)
+        wp.launch_tiled(self._kaporin_search, dim=[dims.N_w],
+                        inputs=[nf, self.strength_rows, KAPORIN_MIN_RHO, self.regularization, self.n_active,
+                                self.active_rows, C, self.schur_d, self.Y, self.G],
+                        outputs=[self.picked, self.rows, self.L], block_dim=KAPORIN_BLOCK_DIM, device=dev)
+        self._build_az()
 
     def _build_az(self):
         dims, dev = self.engine.dims, self.engine.device

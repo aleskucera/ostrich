@@ -158,8 +158,11 @@ class LinearSolverConfig:
     # deflation_row_score, "strength" = AMG strength of connection
     # max_{j!=r} |A_rj| / sqrt(A_rr A_jj), or "rho" = raw stiffness ratio
     # (A_rr - c_r) / c_r with c = C + regularization (no pivoting).
+    # "kaporin" (CUDA only) = greedy search over all active contact rows: each pick is the
+    # row whose elimination lowers the Kaporin number of the Jacobi-scaled Schur complement
+    # most, which is updated after every pick (optim/deflation.py, _select_kaporin_rows).
     deflation_strength_rows: int = 0
-    deflation_row_score: str = "strength"  # "strength" | "rho"
+    deflation_row_score: str = "strength"  # "strength" | "rho" | "kaporin"
     # deflation="rho_pivoted": pivot budget and stopping threshold.
     deflation_max_pivots: int = 16
     deflation_rho_tau: float = 1e2
@@ -203,9 +206,9 @@ class LinearSolverConfig:
             raise ValueError(
                 f"linear.cholesky_refine_steps must be >= 0, got {self.cholesky_refine_steps}"
             )
-        if self.deflation_row_score not in ("strength", "rho"):
+        if self.deflation_row_score not in ("strength", "rho", "kaporin"):
             raise ValueError(
-                "linear.deflation_row_score must be 'strength' | 'rho', "
+                "linear.deflation_row_score must be 'strength' | 'rho' | 'kaporin', "
                 f"got {self.deflation_row_score!r}"
             )
         if self.deflation == "rho_pivoted" and self.deflation_strength_rows != 0:

@@ -7,6 +7,7 @@ examples/conf/engine/ostrich.yaml. The variants change only linear.*:
     Jacobi PCR               the yaml as is (PCR cap 26, tol = atol = 1e-3)
     DPCR + 8 strength rows   joint/control rows + 8 contact rows by strength of connection
     DPCR + 8 rho rows        ... by raw rho = (A_rr - c_r) / c_r
+    DPCR + 8 kaporin rows    ... by the greedy Kaporin search
     DPCR, rho-pivoted        joint/control rows + rho-pivoted Cholesky (tau 1e2, <= 16 rows)
     DPCR + bodies            joint/control rows + the 3 stiffest motions per body
                              (stiffness-from-bodies)
@@ -55,6 +56,8 @@ def variants(base):
                                     deflation_einv="triangular"),
         "DPCR + 8 rho rows": r(base, deflation="joint_control", deflation_strength_rows=8,
                                deflation_row_score="rho", deflation_einv="triangular"),
+        "DPCR + 8 kaporin rows": r(base, deflation="joint_control", deflation_strength_rows=8,
+                                   deflation_row_score="kaporin", deflation_einv="triangular"),
         "DPCR, rho-pivoted": r(base, deflation="rho_pivoted", deflation_einv="triangular"),
         "DPCR + bodies": r(base, deflation="stiffness_from_bodies", deflation_einv="triangular"),
         "Cholesky, refine 0": r(base, solver="cholesky", cholesky_refine_steps=0),

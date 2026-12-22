@@ -1,22 +1,24 @@
 # GNN research: choosing Z₂ for DPCR
 
-Can a small GNN supply the deflation columns Z₂ that follow the joint/control block Z₁, so
-that they remove the hardest stiff modes and the hardest soft modes together, also when the
-terrain touches the chassis? Written 2026-12-17 on top of 21b07b7. Nothing here is in the
-engine. This replaces the network output and the loss proposed in `research_findings.md`,
-"Idea: learned coarse vectors Z₂ from a GNN".
+Can a small GNN supply the deflation columns Z₂ that follow the joint/control block Z₁, so that they remove the
+hardest stiff and soft modes together, also when the terrain touches the chassis? Written 2026-12-17, updated
+2026-12-22. This replaces the network output and the loss proposed in `research_findings.md`, "Idea: learned
+coarse vectors Z₂ from a GNN".
+
+**Status (2026-12-22): no-go for a network that picks 8 rows.** Even the best 8 rows a search can find need more
+iterations than ρ top-16, which costs almost nothing to set up (section 3.4). No network is in the engine or
+trained on the new dataset. In the engine: the greedy Kaporin row search. In the repo: a dataset of 35,280 systems and
+the go/no-go script. Full numbers: `research_findings.md`, last section.
 
 **Summary**
-- Z₂ should be **unit vectors on chosen contact rows**, with the Jacobi diagonal recomputed
-  after the elimination. Such a row removes a stiff and a soft mode together. Predicting the
-  entries of Z₂ did clearly worse.
-- **Greedy Kaporin row search** is the best rule found for choosing the rows. It is a valid
-  DPCR method without any learning, but its setup costs more than the iterations it saves.
-  Its use is as the **training teacher**.
-- **The GNN should output one score per contact row** and learn the teacher's order with a
-  ranking loss. In a pilot this generalised to unseen poses and to an unseen robot.
-- **The GNN is not yet justified by speed.** ρ top-8 is much cheaper to set up and gave the
-  lowest total time at one world (laptop GPU). See "Is it worth building?" in section 2.
+- Z₂ should be **unit vectors on chosen contact rows**, with the Jacobi diagonal recomputed after the elimination.
+  Such a row removes a stiff and a soft mode together. Predicting the entries of Z₂ did clearly worse.
+- **Greedy Kaporin row search** is the best rule found for choosing the rows, and its row selection cannot break the
+  factorization. In the engine it is 1.1–1.9× slower per step than ρ top-8 (8 rows). Its use is as the **training teacher**.
+- **If a network is built, it should output one score per contact row** and learn the teacher's order with a ranking
+  loss. In a pilot this generalised to unseen poses and to an unseen robot.
+- **At runtime use ρ top-16.** It was faster than Kaporin rows in all 9 rollout scenes, at 1 and 64 worlds.
+- **The only case left for smarter selection** is 16 rows with many worlds, where the slowest world decides.
 
 **Notation**
 - A = J M⁻¹ Jᵀ + C. S = the joint/control rows. A_F = the Schur complement on the n active
@@ -88,21 +90,16 @@ def greedy_kaporin(A, k):                  # A = A_F, the joint/control rows alr
 This listing picks the same rows in the same order as the experiment script (28 of 28
 systems), and the gains add up to the drop in log K to 1e-10.
 
-GPU prototype (Warp, float32): the engine's ρ-pivoted Cholesky with a different score.
-1. Once per solve: list the active contact rows (60–200 of about 800 allocated rows) and
-   build the matrix G of A_F on them.
-2. Per round, 3 launches, as many as for a ρ-pivot:
-   - gain: each row a updates its row of G with the previous pivot's column
-     (G_ab −= Y_a Y_b) and sums its gain in the same loop;
-   - argmax;
-   - the engine's unchanged `_pivot_column_kernel`, which extends L, AZ and the diagonal.
-3. A row is accepted only if its current diagonal is ≥ (1 + 1e-3)·c. The search therefore
-   stops by itself when nothing is coupled any more (on average 7.3 of 8 rows used on hard
-   scenes, 6.2 on easy ones).
+**In the engine** (`deflation_row_score = "kaporin"`, CUDA only, `src/ostrich/optim/deflation.py`): build A_F on all
+active contact rows once per solve, then run all rounds in one kernel launch per solve, one thread block per world.
+- A row is accepted only if its current diagonal is ≥ (1 + 1e-3)·c. The search therefore stops by itself when nothing is
+  coupled any more (6.3–7.9 of 8 rows used on average, depending on the scene).
+- The search writes its own pivots into L. Nothing is factorized again, so the fallback of ρ top-k is not needed.
+- log K after the picks matches the float64 search within 0.03%; near-ties are broken differently.
 
-In float32 it needs as many iterations as the float64 version with the same evaluation
-(2.83 / 6 against 2.76 / 5 on hard scenes, 2.15 / 5 against 2.12 / 5 on easy ones), although
-near-ties are broken differently. No Cholesky factorization failed in 525 systems.
+An earlier prototype with 3 launches per round, as for a ρ-pivot, gave the timings on the GTX 1650 below. In float32 it
+needed as many iterations as in float64 with the same evaluation (2.83 / 6 against 2.76 / 5 on hard scenes, 2.15 / 5
+against 2.12 / 5 on easy ones).
 
 ### Is joint/control + greedy Kaporin rows a valid DPCR method?
 
@@ -114,12 +111,12 @@ near-ties are broken differently. No Cholesky factorization failed in 525 system
   and is not picked. 90th percentile of the condition number of the scaled E with 8 rows, hard
   scenes: 4e4, against 2e5 for ρ-pivoting and 3e5 for ρ top-8.
 
-**No, not as the method to run in the form above, because of its setup cost.** Each round needs all pairs of
-active rows, n² work, where a ρ-pivot needs n. That is k·n² in total, plus n² stored values
-(262 KB per world for 256 rows).
+**No, not as the method to run, because of its setup cost.** Each round needs all pairs of active rows: k·n² work in
+total, where ρ-pivoting needs k·n, plus n² stored values. In rollouts on the RTX 3090, 8 Kaporin rows made a step
+1.1–1.9× slower than ρ top-8.
 
 Setup above plain joint/control DPCR, in µs per linear solve, on a **GTX 1650 laptop GPU**
-(medians of 7 repeats, recorded systems; the prototype is not optimised):
+(medians of 7 repeats, recorded systems, 3-launch prototype):
 
 | scene | worlds | ρ top-8 | ρ-pivoted, 8 | **Kaporin, 8** | ρ-pivoted, 16 | **Kaporin, 16** |
 |---|---|---|---|---|---|---|
@@ -142,15 +139,11 @@ systems per scene):
 | TAROS stairs | 944 | 1048 | **788** | 1107 | 1386 |
 | Jackal spike | 1003 | 1090 | **788** | 1076 | 1339 |
 
-- One PCR iteration costs about 40–70 µs at one world on this GPU. Eight Kaporin rows cost
-  280–700 µs more than ρ top-8, so they would have to save about 6–10 iterations. They save
-  about 0.6 (section 3.1).
-- With 64 worlds an iteration costs more (about 200 µs on Helhest stairs) and the slowest
-  world sets the count, so better rows matter more. On Helhest stairs ρ-pivoting (3450 µs)
-  then beat ρ top-8 (3988 µs), but Kaporin (5622 µs) was still slower than both.
-- The other 64-world scenes all ran to the cap of 26 with every rule (section 3.1), so their
-  total times do not compare the rules.
-- RTX 3090 times, with a faster version of the search, are in the next subsection.
+- One PCR iteration costs about 40–70 µs at one world on this GPU. Eight Kaporin rows cost 280–700 µs more than ρ top-8,
+  so they would have to save about 6–10 iterations. They save about 0.6 (section 3.1).
+- With 64 worlds the slowest world sets the count, so better rows matter more. On Helhest stairs ρ-pivoting (3450 µs)
+  beat ρ top-8 (3988 µs), but Kaporin (5622 µs) was slower than both. The other 64-world scenes ran to the cap of 26 with
+  every rule, so their times do not compare the rules.
 
 **Cheaper variants**
 - Replace −log(1 − s²) by s². The gain becomes u_rᵀ (Σ_i u_i u_iᵀ) u_r, with u the row
@@ -162,8 +155,8 @@ systems per scene):
 
 ### Faster version: ρ shortlist and one kernel
 
-Added 2026-12-18. The search does not need all active rows as candidates. ρ finds the stiff
-rows, and the greedy search only has to avoid the near-copies among them:
+Prototype of 2026-12-18, not in the engine (the engine version searches all active rows). ρ finds the stiff rows, and the
+greedy search only has to avoid the near-copies among them:
 
 1. Take the 32 contact rows with the highest raw ρ (the score of ρ top-k, already in the engine).
 2. Factor the joint/control rows and build the 32 × 32 matrix of A_F on the shortlist only.
@@ -199,7 +192,7 @@ recorded systems (1 world) or 6 batches (64 worlds):
 
 - The shortlist halves the setup on Helhest and TAROS stairs, and makes Kaporin about as cheap
   to set up as ρ-pivoting with 8 rows and cheaper with 16.
-- **ρ top-16 is still faster in total in all four columns.** Going from 8 to 16 ρ rows adds
+- **ρ top-16 is still faster in total in all four columns** (confirmed in rollouts, see the conclusion). Going from 8 to 16 ρ rows adds
   2–13 µs of setup at one world; choosing 8 rows well adds about 60–95 µs.
 - Jackal and TAROS stairs with 64 worlds are left out: they ran to the cap with practically
   every rule.
@@ -221,24 +214,24 @@ of the rows, depending on the scene). Float64, stairs, search over all rows:
 (This table uses a different sample of systems than the shortlist table.)
 
 **Open points**
-- Only flat, stairs and surface recordings were used. Ridge and spike, where the choice of rows
-  may matter most, were not tested, nor was a running simulation.
-- The factorization failed with 16 Kaporin rows on Jackal stairs, 64 worlds: 2 failed worlds
-  in 6 batches. An engine version needs the fallback that ρ top-k has.
-- The joint/control block is factored twice (steps 2 and 4). Extending the first factor, as
-  ρ-pivoting does, would save at most about 20–50 µs at one world.
-- The prototype is CUDA only and is not in the repo.
+- The shortlist version was only timed on recorded stairs systems. It refactors all rows at the end, and that failed for 2
+  worlds in 6 batches with 16 rows on Jackal stairs. An engine version should extend the first factor, as the full search
+  does now; then it needs no fallback and saves at most about 20–50 µs at one world.
+- In float32 the Kaporin rows lose part of their advantage: 8 rows on Jackal flat need 10.2 iterations in the engine, 4.9
+  in float64. Cause not proven (`research_findings.md`, last section).
 
 ### Conclusion
 
-Use the search offline, as a reference for other rules and as the teacher of the network. The
-shortlist version is a usable DPCR variant, but at runtime prefer **ρ top-16**: it was faster on
-the recorded stairs systems and needs no new code (`deflation_strength_rows = 16`,
-`deflation_row_score = "rho"`). Still to be confirmed in full rollouts, with ridge and spike.
+Use the search offline, as a reference for other rules and as the teacher of a network. At runtime prefer **ρ top-16**
+(`deflation_strength_rows = 16`, `deflation_row_score = "rho"`). In rollouts of the 9 wheeled scenes it was faster than
+Kaporin rows everywhere, and faster than ρ top-8 on 6 of 9 scenes at both 1 and 64 worlds. On Jackal with 64 worlds it is 5–7%
+slower than ρ top-8 and causes more fallbacks. Ridge and spike were tested on recorded systems only (section 3.4).
 
 ---
 
 ## 2. Recommended GNN approach
+
+How to build the network if the idea is taken up again. See "Is it worth building?" first.
 
 ### Prediction target
 
@@ -280,6 +273,21 @@ ignoring c):
 summaries Σ s², gain, max s². No pose, terrain, wheel or robot label, so that the network
 cannot tie itself to one robot or to driving upright.
 
+**Also give it the right-hand side b** (idea of 2026-12-22, not tested; the pilot did not have it). ρ and Kaporin look only
+at A, but the iteration count also depends on b: a bad mode that b hardly contains does not need a row. The engine knows b
+before it chooses the rows (`base_engine.py`, `_solve`: `compute_linear_system`, then `preconditioner.update`), and PCR starts
+from x = 0, so b is the starting residual. The dataset stores b for every system.
+- **Use the reduced b**, which is what PCR solves for: b_F − A_FS A_SS⁻¹ b_S, scaled per row, β_r = b_r / √A_rr. Update it with
+  A_F after each pass.
+- **Per row:** |β_r| / ‖β‖. **Global:** log₁₀ of ‖b_F‖ over the stopping threshold max(tol·‖b‖, atol). A small value means that
+  few or no rows are needed.
+- **Per pair:** s_ri β_r β_i. Flipping a friction axis changes the sign of both s_ri and β, so β alone must enter as |β_r|, but
+  this product does not change. Its sum also has the cheap form Σ_i s_ri β_r β_i φ(h_i) = β_r u_rᵀ [ Σ_i φ(h_i) β_i u_i ].
+- **It needs a teacher that sees b.** The order of the greedy Kaporin search does not depend on b, so with those labels the
+  network has nothing to learn from it. Use rows found by search on the true iteration count (section 3.4).
+- **Adjoint:** its right-hand side is different. With `adjoint.reuse_deflation_factor` it reuses the rows chosen for the forward
+  b, which can cost iterations but not correctness.
+
 **Layers** (as in the pilot): encoder MLP, 3 message-passing rounds with a residual update and
 the mean over all rows as global context, readout MLP to one score. Hidden size 32.
 
@@ -307,17 +315,22 @@ of a pair, which is equally good.
 
 ### Training process
 
-1. **Record systems** with `dump_wheeled_systems.py`: normal driving plus chassis on a ridge,
-   a spike between the wheels, upside down, tipped. All Newton iterations, not only converged
-   ones.
-2. **Label offline** in float64: eliminate the joint/control rows, run the greedy Kaporin
-   search, store the order of the first k rows.
+1. **Record systems**: done. `test_scripts/deflation/record_row_dataset.py`, 35,280 raw systems of Jackal, Helhest and TAROS
+   on flat, surface, stairs, back, tip, ridge and spike (Newton iterations 2, 6 and 15), in
+   `data/baselines/row_selection/` (git-ignored). Each system is tagged with the solver that drove the rollout: Kaporin 8, ρ 16
+   or the default Jacobi PCR.
+2. **Label offline** in float64: eliminate the joint/control rows, run the greedy Kaporin search, store the order of the
+   first k rows and their gains. Weight the loss by the gain, since left/right contacts often tie.
+   If b is an input, label with the search on the true iterations instead (engine's float32 solver), averaged over a few small
+   changes (about 1%) of the same b. Otherwise the labels contain luck: with 1% noise on b the best 8 rows found went from 1.59
+   to 2.14 iterations.
 3. **Make one training example per pass**: the original A_F with rows 1–4 as labels, and A_F
    after eliminating rows 1–4 with rows 5–8 as labels.
 4. **Train**: AdamW, learning rate 3e-3 with cosine decay, batch 128, 50 epochs. At most a few
    minutes per network on the laptop GPU.
-5. **Hold out a whole robot and whole poses**, not random systems. Neighbouring Newton
-   iterations are nearly identical, so a random split would look too good.
+5. **Hold out a whole robot and whole poses**, not random systems, because neighbouring Newton iterations are nearly
+   identical. Report results per driving solver: a deployed network drives a DPCR solver, and the Jacobi-driven systems are
+   harder.
 6. **Judge by** PCR iterations (mean, p90, share at the cap) with the engine's float32 solver,
    then by ms per step. Not by the loss.
 
@@ -326,31 +339,27 @@ instead of the teacher's, so that it learns to correct its mistakes, and 16 rows
 
 ### Is it worth building?
 
-Not yet clear, and the limit is time, not accuracy.
-- **Little room in iterations.** With the engine's solver on hard scenes: ρ top-8 5.4, the
-  teacher with 8 rows 4.8, with 16 rows 3.7. At 40–70 µs per iteration (one world, GTX 1650)
-  even a free network that matches the teacher saves about 25–40 µs per solve with 8 rows and
-  70–120 µs with 16, before the cost of the larger E.
-- **The inputs are not free.** Estimated from the measured parts (building G plus two gain
-  rounds): 120–260 µs at one world, about the same as 8 ρ-pivots (125–298 µs), and without the
-  network itself. At 64 worlds the estimate is equal to or above 8 ρ-pivots in all four scenes.
-- **Where it could win:** many worlds, where the slowest one decides; more rows, since the
-  passes stay few while pivot rounds grow with k; and larger robots or piles of contacts.
+**Not with 8 rows, and probably not with 16 at one world.**
+- **The go/no-go test failed for 8 rows** (section 3.4): the best 8 rows found need 0.5 more iterations than ρ top-16.
+- **Little room with 16 rows.** The best 16 rows save 0.27 iterations over ρ top-16, 0.54 on hard systems, and the teacher
+  itself already saves 0.44 on hard ones. One iteration costs 40–70 µs at one world (GTX 1650).
+- **The inputs are not free.** Estimated from the measured parts (building G plus two gain rounds, GTX 1650): 120–260 µs at one
+  world, without the network itself. At 64 worlds the estimate is equal to or above 8 ρ-pivots in all four scenes.
+- **Where it could still win:** many worlds, where the slowest one decides, and larger robots or piles of contacts.
 
-Suggested order:
-1. ρ-pivoting with a fixed 8 and 16 rows (τ ≈ 0 instead of 100) against ρ top-8 in the engine,
-   1 and 64 worlds, RTX 3090. No new code. This is what a network has to beat.
-2. Explain the systems that stay at the cap with every rule (section 3.1). They set the time
-   with many worlds, and no choice of rows fixes them.
-3. Repeat the pilot with 16 rows and a larger system (the Jackal train).
-4. Write a GNN kernel only if step 3 shows fewer iterations than ρ top-16, or the same as
-   ρ-pivoting at a clearly lower setup cost. Start with the MLP.
+Suggested order, if the idea is taken up again:
+1. Kaporin with 16 rows and the shortlist in the engine, 64 worlds, against ρ top-16. If the teacher does not win there, a network
+   will not either. ρ-pivoting with a fixed 16 rows (τ ≈ 0) needs no new code and belongs in the same comparison.
+2. Explain the systems that stay at the cap with every rule (section 3.1). They set the time with many worlds, and no choice of
+   rows fixes them.
+3. Repeat the go/no-go test on the Jacobi-driven systems and on a larger robot (the Jackal train).
+4. Only then train a network. Start with the MLP.
 
 ---
 
-## 3. Preliminary offline results
+## 3. Offline results
 
-**Data.** 21 scenes: Jackal, Helhest, TAROS × flat, stairs, surface, back (upside down), tip
+**Data (sections 3.1–3.3, before the new dataset).** 21 scenes: Jackal, Helhest, TAROS × flat, stairs, surface, back (upside down), tip
 (rolled by 110°), ridge (chassis on a narrow box), spike (a thin box between the wheels). One
 rollout of 1.2 s per scene, 600–960 recorded systems each.
 
@@ -467,9 +476,29 @@ systems, so only the TAROS columns test generalisation.
    0.8 iterations; MLP to GNN gains at most 0.4 with two passes, and nothing when trained on
    all poses.
 3. **It does not beat ρ-pivoting in iterations.** Any advantage has to come from setup time,
-   which has not been measured.
+   which has not been measured for a network.
 
-### 3.4 Limits of these results
+### 3.4 Go/no-go test on the new dataset (2026-12-22)
+
+672 DPCR-driven systems, 32 per robot and scene, the engine's float32 solver, 1% noise on the right-hand side.
+"Oracle" = the best rows found by a local search on each system's true iteration count
+(`test_scripts/deflation/row_selection_oracle.py`). Hard = plain DPCR needs at least 8 iterations.
+
+| rows | all, mean | hard, mean / p90 | slowest of 64 worlds |
+|---|---|---|---|
+| ρ top-8 | 2.98 | 4.48 / 12 | 9.4 |
+| Kaporin, 8 | 2.35 | 3.04 / 5 | 6.6 |
+| **oracle, 8** | **2.14** | **2.72 / 5** | 7.1 |
+| **ρ top-16** | **1.63** | **2.16 / 4** | 4.8 |
+| Kaporin, 16 | 1.52 | 1.72 / 3 | **3.4** |
+| oracle, 16 | 1.37 | 1.62 / 2 | 4.0 |
+
+- **8 rows: no-go.** The oracle needs 0.50 more iterations than ρ top-16 (95% interval 0.36–0.64).
+- **16 rows: little room.** The oracle saves 0.27 iterations (0.13–0.41), on hard systems 0.54 (0.26–0.82).
+- Limits: a local search, so slightly better rows may exist; "slowest of 64" is resampled, not a rollout; the harder
+  Jacobi-driven systems were not tested.
+
+### 3.5 Limits of sections 3.1–3.3
 
 - One short rollout per scene; neighbouring systems are similar.
 - The network was evaluated in float64 only, not with the engine's solver.
@@ -477,4 +506,4 @@ systems, so only the TAROS columns test generalisation.
 - Section 3.1 covers only the hard scenes.
 - The definition and use of the Kaporin number are from memory, and the literature was not
   searched for this row rule, so no novelty claim should be made yet.
-- The scripts, recordings and trained networks are not in the repo.
+- The scripts, recordings and trained networks of these sections are not in the repo.

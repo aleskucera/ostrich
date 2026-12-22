@@ -332,7 +332,7 @@ class NewtonSolveRecorder:
         flag = None
         if e.direct is not None:
             flag, valid = e.direct.factor_failure, self._one
-        elif e.deflation is not None and e.deflation.strength_rows > 0:
+        elif e.deflation is not None and e.deflation.strength_rows > 0 and not e.deflation.kaporin:
             # strength_dropped is only written when a world failed (any_failure), else stale
             flag, valid = e.deflation.strength_dropped, e.deflation.any_failure
         elif e.deflation is not None:

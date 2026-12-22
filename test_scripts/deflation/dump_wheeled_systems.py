@@ -417,7 +417,7 @@ def main():
                     help="use DPCR (Z = joint/control rows + strength rows) with Jacobi on "
                          "diag(A_F) (schur) or diag(A) (full); default: plain Jacobi PCR")
     ap.add_argument("--deflation-strength-rows", type=int, default=8)
-    ap.add_argument("--row-score", choices=["strength", "rho"], default="strength",
+    ap.add_argument("--row-score", choices=["strength", "rho", "kaporin"], default="strength",
                     help="with --deflation-jacobi: score of the top-k rows (strength of connection or raw rho)")
     ap.add_argument("--rho-pivoted", action="store_true",
                     help="with --deflation-jacobi: DPCR with rho-pivoted Cholesky instead of strength rows")
