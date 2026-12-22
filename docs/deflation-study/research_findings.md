@@ -1364,3 +1364,84 @@ differences, up to 20). The harder Jacobi-driven systems were not tested.
 - If row selection is pursued further: 16 Kaporin rows with a cheaper search (32-row shortlist, `gnn_research.md`,
   section 1) at 64 worlds.
 - Diagnose Newton first: it runs to its cap with every solver, and it can diverge.
+
+## First MLP for the row selection (2026-12-22)
+
+Can a very small MLP copy the greedy Kaporin ranking of the contact rows? On top of 9c90b4c (not committed at the time
+of writing), RTX 3090 (cuda:0). Scripts: `test_scripts/deflation/kaporin_teacher.py`, `train_row_mlp.py`.
+
+**Outcome**
+- The MLP learns part of the ranking, but its rows are hardly better than ρ rows: no gain with 8 rows, 0.06 iterations
+  with 16.
+- DPCR needs far fewer iterations than Jacobi PCR, but nearly all of that comes from DPCR with ρ rows, not from the MLP.
+- Inference is fast enough for the engine (about 40 µs at one world), but saves too few iterations to pay for itself.
+
+### Training
+
+**Teacher: greedy Kaporin search over all active contact rows**, offline in float64. Eliminate the joint/control rows,
+score every remaining contact row by the drop in log K that eliminating it gives, take the best, eliminate it, score
+again, until no row has a gain. Same rule as `deflation_row_score = "kaporin"`, without the limit of 8 or 16 rows.
+- It ranks 4–28 rows per system (scene means); the rest have no gain left and stay unranked.
+- Scoring only once and sorting is a bad teacher: with 8 rows it needs 3.2 iterations, against 2.7 for ρ and 2.3 for
+  the greedy search (4,032 systems, mean over the 21 robot/scene pairs).
+- Checks: the gains add up to the drop in log K within 2e-10. On 6 scenes 92–100% of the rows are at the same position
+  as in the engine's float32 search.
+
+**Network.** One score per contact row, in one pass; the rows with the highest scores are eliminated. Two hidden layers
+of 32 (ReLU), 15 dimensionless inputs:
+- the row itself: log ρ, log of its diagonal over the world mean, friction flag, second-tangent flag, rotational share
+  of the diagonal, log of its share of ‖b‖;
+- row count, count of stiff rows and largest ρ, each over the rows of the same kind on the same body, over the body, and
+  over the world.
+
+It sees neither couplings between rows nor A_F, which are the expensive part of the teacher.
+
+**Loss and data.** Plackett–Luce ranking loss on the teacher's order, each pick weighted by its gain, near-copies of
+earlier picks left out (`gnn_research.md`, section 2). AdamW, learning rate 3e-3 with cosine decay, batch 256,
+30 epochs, 2 seeds. Dataset of the previous section: 26,291 training systems; every 4th world is held out (8,820 test
+systems).
+
+**Unseen robot.** A second MLP was trained on Helhest and Jackal only. On TAROS it orders 60% of the row pairs like the
+teacher (66% if trained on TAROS too, ρ 57%) and needs 2.35 iterations with 16 rows (2.23; ρ 2.42).
+
+### Iterations against the production solver
+
+The held-out systems, the engine's float32 solvers (cap 26, tol = atol = 1e-3), MLP trained on all robots, seed 0:
+
+| solver | mean iterations | hit the cap |
+|---|---|---|
+| Jacobi PCR (production) | 16.4 | 41% |
+| DPCR, joint/control rows only | 8.8 | 6% |
+| DPCR + ρ 16 | 1.79 | 1% |
+| **DPCR + MLP 16** | **1.72** | 1% |
+| DPCR + MLP 32 | 1.13 | 1% |
+| **DPCR + ρ 32** | **1.04** | 1% |
+
+Fewer iterations are not the same as less time: at 64 worlds a DPCR iteration costs roughly twice as much as a Jacobi
+one.
+
+### Inference time
+
+µs per inference, all allocated contact rows (768 per world):
+
+| | 1 world | 64 worlds |
+|---|---|---|
+| PyTorch (eager), network only | 136 | 287 |
+| Warp in a CUDA graph, inputs + network | **40–46** | **61–70** |
+| TensorRT 11.5, network only | 21 | 55 |
+| TensorRT 11.5 in a CUDA graph, network only | **10** | **47** |
+| for comparison: ρ score | 1.7 | 2.0 |
+
+- Computing the inputs takes 7–12 µs of the Warp time. With TensorRT the total would be about 20 / 60 µs (estimate).
+- The Warp version picks the same top 16 rows as PyTorch. TensorRT was captured in a standalone C++ program, not inside
+  Warp's graph.
+- These benchmark scripts are not in the repo.
+
+### Limits
+
+- Recorded systems, not rollouts. The rollout of Jacobi PCR, ρ 16 and ρ 32 in the same run is still to be done, and
+  ρ 32 has not been run in the engine at all.
+- **Contact rows without a body:** every system of the three surface scenes has 8 active contacts with no body and a zero
+  Jacobian, about 20% of the contact rows there. They do not change the solution, but they distort the inputs summed
+  over a body and the world. Filter them out before training again. Cause not known, possibly contacts between static
+  shapes.
