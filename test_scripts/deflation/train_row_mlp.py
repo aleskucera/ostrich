@@ -15,7 +15,7 @@ Compared on the held-out worlds with rho (the engine's rule) and the teacher its
     order        share of row pairs in the teacher's order, among its picks with gain > MIN_GAIN
     top 8 / 16   share of those picks (the first 8 / 16) that are in the method's top 8 / 16
     log K        drop in log K with the method's top 8 rows / with the teacher's
-    it. 8 / 16   iterations of the engine's float32 solver with the top 8 / 16 rows, mean / p90
+    it. 8 / 16 / 32   iterations of the engine's float32 solver with the top 8 / 16 / 32 rows, mean / p90
 
 Run (from the repo root, on cuda:0), after kaporin_teacher.py:
     PYTHONPATH=. .venv/bin/python test_scripts/deflation/train_row_mlp.py
@@ -40,6 +40,7 @@ INPUTS = ("log rho", "log diag / world mean", "friction", "second tangent", "rot
 HIDDEN = 32
 MAX_PICKS = 32          # picks used in the loss
 MIN_GAIN = 0.01         # picks below are ignored in "order" and "top 8 / 16"
+BUDGETS = (8, 16, 32)    # rows eliminated in "it."
 MODELS = {"all": ROBOTS, "no taros": ("helhest", "jackal")}
 
 
@@ -111,7 +112,13 @@ def ranking_loss(score, rank, gain, copy_step, valid):
     return ((nll * weight).sum(1) / weight.sum(1)).mean()
 
 
-def train(parts, robots, seed, epochs, device):
+def row_mlp():
+    return torch.nn.Sequential(torch.nn.Linear(len(INPUTS), HIDDEN), torch.nn.ReLU(),
+                               torch.nn.Linear(HIDDEN, HIDDEN), torch.nn.ReLU(), torch.nn.Linear(HIDDEN, 1))
+
+
+def train(parts, robots, seed, epochs, device, build=row_mlp, keys=("x",)):
+    """build() makes the network; it is called with the entries keys of a part, the first standardised."""
     chosen = [(p, torch.as_tensor(~test, device=device) & (p["rank"] == 0).any(1))
               for robot, _, p, test in parts if robot in robots]
     n = max(p["valid"].shape[1] for p, _ in chosen)
@@ -119,11 +126,11 @@ def train(parts, robots, seed, epochs, device):
     def stack(name, empty):
         return torch.cat([torch.nn.functional.pad(p[name][keep], (0, 0) * (p[name].dim() - 2) +
                                                   (0, n - p[name].shape[1]), value=empty) for p, keep in chosen])
-    x, valid = stack("x", 0.0), stack("valid", False)
+    x, valid = stack(keys[0], 0.0), stack("valid", False)
+    others = [stack(k, 0) for k in keys[1:]]
     labels = [stack("rank", -1), stack("gain", 0.0), stack("copy_step", NEVER)]
     torch.manual_seed(seed)
-    model = torch.nn.Sequential(torch.nn.Linear(len(INPUTS), HIDDEN), torch.nn.ReLU(),
-                                torch.nn.Linear(HIDDEN, HIDDEN), torch.nn.ReLU(), torch.nn.Linear(HIDDEN, 1)).to(device)
+    model = build().to(device)
     mean, std = x[valid].mean(0), x[valid].std(0)
     batch, steps = 256, epochs * (len(x) // 256)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
@@ -133,7 +140,7 @@ def train(parts, robots, seed, epochs, device):
         if step % (len(x) // batch) == 0:
             order = torch.randperm(len(x), device=device)
         i = order[(step % (len(x) // batch)) * batch:][:batch]
-        loss = ranking_loss(model((x[i] - mean) / std)[..., 0], *(a[i] for a in labels), valid[i])
+        loss = ranking_loss(model((x[i] - mean) / std, *(a[i] for a in others))[..., 0], *(a[i] for a in labels), valid[i])
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -141,12 +148,13 @@ def train(parts, robots, seed, epochs, device):
         losses.append(loss.detach())
     losses = torch.stack(losses)
     print(f"  {len(x)} training systems, loss {losses[:20].mean():.3f} -> {losses[-100:].mean():.3f}", flush=True)
-    return dict(model=model, mean=mean, std=std)
+    return dict(model=model, mean=mean, std=std, keys=keys)
 
 
-def scores_of(net, x, valid):
+def scores_of(net, part):
+    x, *others = (part[k] for k in net["keys"])
     with torch.no_grad():
-        return torch.where(valid, net["model"]((x - net["mean"]) / net["std"])[..., 0], -torch.inf)
+        return torch.where(part["valid"], net["model"]((x - net["mean"]) / net["std"], *others)[..., 0], -torch.inf)
 
 
 def agreement(score, rank, gain):
@@ -165,16 +173,17 @@ def agreement(score, rank, gain):
 def evaluate(parts, raw, nets, device):
     """{method: {metric: (test systems,)}} plus robot, scene and solver of each test system."""
     methods = ["rho", *nets, "teacher"]
-    out = {m: {k: [] for k in ("order", "top 8", "top 16", "log K", "it. 8", "it. 16")} for m in methods}
-    info = {k: [] for k in ("robot", "scene", "solver")}
+    out = {m: {k: [] for k in ("order", "top 8", "top 16", "log K", *(f"it. {k}" for k in BUDGETS))} for m in methods}
+    info = {k: [] for k in ("robot", "scene", "solver", "world")}
     benches = {}
     for robot, scene, p, test in parts:
         d, idx = raw[robot, scene], np.nonzero(test)[0]
         nf = int(d["meta"]["offset_n"])
         n = int(p["valid"][idx].sum(1).max())
-        x, valid, rho, rank, gain = (p[k][idx][:, :n] for k in ("x", "valid", "rho", "rank", "gain"))
+        p = {k: a[idx][:, :n] for k, a in p.items()}
+        valid, rho, rank, gain = (p[k] for k in ("valid", "rho", "rank", "gain"))
         G, _, _, rows = reduced_system(d, idx, nf, device)
-        for k in (8, 16):
+        for k in BUDGETS:
             if (robot, k) not in benches:
                 benches[robot, k] = Bench(d, d["meta"], len(idx), k)
             assert benches[robot, k].W == len(idx)
@@ -182,18 +191,19 @@ def evaluate(parts, raw, nets, device):
         teacher = torch.where(rank >= 0, -rank.double(), -torch.inf)
         best = captured_gain(G, valid, ranked_rows(teacher, 8))[:, -1]
         for m in methods:
-            s = teacher if m == "teacher" else rho.masked_fill(~valid, -torch.inf) if m == "rho" else scores_of(nets[m], x, valid)
+            s = teacher if m == "teacher" else rho.masked_fill(~valid, -torch.inf) if m == "rho" else scores_of(nets[m], p)
             for name, a in zip(("order", "top 8", "top 16"), agreement(s, rank, gain)):
                 out[m][name].append(a)
             ratio = captured_gain(G, valid, ranked_rows(s, 8))[:, -1] / best
             out[m]["log K"].append(torch.where(best > MIN_GAIN, ratio, torch.nan).cpu().numpy())
-            for k in (8, 16):
+            for k in BUDGETS:
                 pick = ranked_rows(s, k)
                 pick = torch.where(pick >= 0, torch.gather(rows, 1, pick.clamp(min=0)), -1)
                 out[m][f"it. {k}"].append(benches[robot, k].score(pick.cpu().numpy())[0])
         info["robot"] += [robot] * len(idx)
         info["scene"] += [scene] * len(idx)
         info["solver"] += list(d["solver"][idx])
+        info["world"] += list(d["world"][idx])
     return ({m: {k: np.concatenate(v) for k, v in r.items()} for m, r in out.items()},
             {k: np.array(v) for k, v in info.items()})
 
@@ -208,11 +218,11 @@ def ranked_rows(score, k):
 def report(result, groups):
     for title, chosen in groups:
         print(f"\n{title} ({chosen.sum()} test systems)")
-        print(f"  {'':12s}   order   top 8  top 16   log K        it. 8       it. 16")
+        print(f"  {'':19s}   order   top 8  top 16   log K " + "".join(f"{f'it. {k}':>13s}" for k in BUDGETS))
         for m, r in result.items():
             share = "".join(f"{np.nanmean(r[k][chosen]):8.1%}" for k in ("order", "top 8", "top 16", "log K"))
-            its = "".join(f"{r[k][chosen].mean():8.2f} /{np.percentile(r[k][chosen], 90):3.0f}" for k in ("it. 8", "it. 16"))
-            print(f"  {m:12s}{share} {its}")
+            its = "".join(f"{r[k][chosen].mean():8.2f} /{np.percentile(r[k][chosen], 90):3.0f}" for k in (f"it. {b}" for b in BUDGETS))
+            print(f"  {m:19s}{share} {its}")
 
 
 def main():

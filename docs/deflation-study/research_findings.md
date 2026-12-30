@@ -1445,3 +1445,88 @@ one.
   Jacobian, about 20% of the contact rows there. They do not change the solution, but they distort the inputs summed
   over a body and the world. Filter them out before training again. Cause not known, possibly contacts between static
   shapes.
+
+## First GNN for the row selection, against the MLP (2026-12-30)
+
+Does it help if the contact rows can exchange information before they are scored? On top of eca699b (not committed at
+the time of writing), RTX 3090 (cuda:0). Script: `test_scripts/deflation/train_row_gnn.py`; it trains and evaluates all
+networks below. Same teacher, loss, data, split and training as the MLP (previous section).
+
+**Outcome**
+- **No fewer iterations.** The GNN orders the rows much more like the teacher (79% of the row pairs, MLP 67%), but its
+  top 8 rows are hardly better, and it needs as many iterations as the MLP with 8, 16 and 32 rows.
+- It does not beat the control either (the same network without message passing).
+- The ordering generalises: trained without TAROS, it orders 74% of the pairs on TAROS (MLP 60%). The iterations there
+  are no better.
+
+### Network
+
+Rows send messages along row → body → body → row, the structure of A_F = J_F M̂ J_Fᵀ + C with
+M̂ = M⁻¹ − M⁻¹J_Sᵀ A_SS⁻¹ J_S M⁻¹. With u_r = J_rᵀ / √(A_F)_rr, a row receives exactly Σ_{i≠r} s_ri² φ(h_i), without
+forming A_F.
+- **The body-body step is needed.** Rows without a shared body carry 44–82% of the squared coupling on flat, surface and
+  stairs, 13–26% on ridge (48 systems per robot and scene).
+- 17 inputs: the 15 of the MLP, plus log ρ and the log diagonal ratio from A_F. 32 numbers per row, 3 rounds, one score
+  per row in one pass, 18,465 weights (MLP 1,601).
+- **Control:** the GNN with 0 rounds and 91 numbers per row, 18,474 weights, same 17 inputs.
+- Checks: the messages match the pairwise couplings within 6e-6; the scores do not depend on row order, padding or the
+  sign of a friction row. On 105 systems the GNN can be overfitted to 97% of the row pairs, near-copies left out.
+
+### Results
+
+8,820 held-out systems, networks trained on all robots, mean of 2 seeds, the engine's float32 solver (cap 26):
+
+| | row pairs in order | top 8 found | it. 8 rows | 16 rows | 32 rows |
+|---|---|---|---|---|---|
+| ρ | 55% | 87.1% | 3.05 | 1.79 | **1.05** |
+| MLP | 67% | 86.4% | 3.10 | 1.73 | 1.11 |
+| control | 70% | 86.5% | 3.12 | 1.71 | 1.08 |
+| **GNN** | **79%** | 87.0% | 3.09 | 1.73 | 1.11 |
+| teacher | 100% | 100% | **2.28** | **1.54** | 1.39 |
+
+The teacher stops ranking when no gain is left, so it does not use all 32 rows.
+
+Iterations saved by the GNN (95% interval, resampling the 294 test worlds):
+
+| rows | over MLP | over control | over ρ |
+|---|---|---|---|
+| 8 | +0.02 [−0.03, +0.06] | +0.04 [−0.01, +0.08] | −0.03 [−0.10, +0.03] |
+| 16 | +0.01 [−0.02, +0.04] | −0.01 [−0.03, +0.01] | +0.06 [+0.01, +0.13] |
+| 32 | +0.00 [−0.02, +0.02] | −0.03 [−0.05, −0.00] | −0.06 [−0.09, −0.03] |
+
+The intervals cover the choice of test worlds, not the training seed. The script prints about 50 more comparisons per
+robot and driving solver; single ones that exclude zero there are expected by chance.
+
+### Why a better order does not help
+
+- **It hardly changes which rows are picked:** the top 8 contain 86–87% of the teacher's first 8 with every method. The
+  better order is mostly within the picked rows or far down the list, where it does not matter.
+- **Near-copies are part of it.** About 1.2 of the 8 picks of every network are near-copies (s² > 0.9) of a better
+  pick, 0.5 for the teacher. A one-pass network gives almost identical rows almost identical scores.
+
+Test with the saved networks: skip a row that is a near-copy of one already picked. Mean iterations, plain / skipped:
+
+| | 8 rows | 16 rows |
+|---|---|---|
+| ρ | 3.05 / 2.79 | 1.79 / 2.12 |
+| MLP | 3.11 / 2.84 | 1.74 / 2.07 |
+| control | 3.12 / 2.84 | 1.71 / 2.06 |
+| GNN | 3.09 / **2.76** | 1.72 / 2.09 |
+| teacher | 2.28 / 2.49 | 1.55 / 2.04 |
+
+- With 8 rows, skipping helps every method except the teacher. The GNN is then ahead of the MLP (+0.09 [+0.04, +0.13])
+  and the control (+0.08 [+0.04, +0.12]), but not clearly of ρ (+0.03 [−0.04, +0.10]).
+- With 16 rows, skipping hurts everyone: a near-copy can still be a good pick later. A fixed rule is not enough; the
+  scores have to be updated after some picks, as the teacher does.
+- Still 0.5 iterations behind the teacher with 8 rows, so near-copies are not the whole explanation.
+
+This test is not in the repo.
+
+### Limits
+
+- Recorded systems, not rollouts, 2 seeds, no tuning of the network. Inference time was not measured.
+- The contacts without a body (previous section) are still in the data. They send no messages, but count in the inputs
+  summed over a body and the world.
+
+**Next step:** two passes (pick, eliminate, compute the inputs again, pick the rest), for MLP and GNN alike. In the pilot
+(`gnn_research.md`, section 3.3) the second pass helped more than message passing.
