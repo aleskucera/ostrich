@@ -1,6 +1,6 @@
 """Does a graph neural network (GNN) rank the contact rows better than the row MLP (train_row_mlp.py)?
 
-Same teacher, loss, data, split and training as the MLP, and also one score per row in one pass. The
+Same teacher, data, split and training as the MLP, and also one score per row in one pass. The
 difference: the rows exchange messages along row -> body -> body -> row, the structure of
 
     A_F = J_F Mh J_F^T + C,   Mh = M^-1 - M^-1 J_S^T A_SS^-1 J_S M^-1,   S = joint/control rows.
@@ -20,6 +20,9 @@ Networks, each trained like the MLP ("all" and "no taros"):
     MLP        row MLP, 15 inputs per row
     control    the GNN without rounds, as wide as needed for the same number of weights
     GNN        17 inputs (those of the MLP + EXTRA_INPUTS), ROUNDS rounds
+    pair GNN   the GNN with pair_loss instead of the MLP's ranking loss, and one more input: the place of
+               the row when the rows are sorted by their total coupling, sum over i != r of s_ri^2
+               (no gain of the teacher is used)
 
 The report is that of train_row_mlp.py, plus iterations saved with 95% intervals. For these, whole
 worlds are resampled, because the systems of one world are similar; both seeds are averaged first.
@@ -38,13 +41,14 @@ import torch
 import warp as wp
 
 from test_scripts.deflation.kaporin_teacher import DATA, ROBOTS, pack_rows, reduced_system, squared_couplings
-from test_scripts.deflation.train_row_mlp import (BUDGETS, HIDDEN, INPUTS, MODELS, evaluate, load, report, row_mlp,
-                                                  train)
+from test_scripts.deflation.train_row_mlp import (BUDGETS, HIDDEN, INPUTS, MIN_GAIN, MODELS, evaluate, load,
+                                                  ranking_loss, report, row_mlp, train)
 
 EXTRA_INPUTS = ("log rho of A_F", "log diag of A_F / diag of A")
+PLACE_INPUT = ("log place by total coupling",)
 ROUNDS = 3
 CONTROL_HIDDEN = 91     # gives the control as many weights as the GNN
-KEYS = ("x_graph", "valid", "body", "u", "v")
+GRAPH = ("valid", "body", "u", "v")
 SOLVERS = {0: "Kaporin 8", 1: "rho 16", 2: "Jacobi PCR"}
 
 
@@ -69,9 +73,9 @@ def deliver(R, Q, phi):
 
 
 class RowGNN(torch.nn.Module):
-    def __init__(self, hidden=HIDDEN, rounds=ROUNDS):
+    def __init__(self, hidden=HIDDEN, rounds=ROUNDS, inputs=INPUTS + EXTRA_INPUTS):
         super().__init__()
-        self.encoder = mlp(len(INPUTS) + len(EXTRA_INPUTS), hidden, hidden)
+        self.encoder = mlp(len(inputs), hidden, hidden)
         self.message = torch.nn.ModuleList(torch.nn.Linear(hidden, hidden) for _ in range(rounds))
         self.update = torch.nn.ModuleList(mlp(3 * hidden + 1, hidden, hidden) for _ in range(rounds))
         self.readout = mlp(hidden, hidden, 1)
@@ -89,9 +93,24 @@ class RowGNN(torch.nn.Module):
         return self.readout(h)
 
 
-NETWORKS = {"MLP": (row_mlp, ("x",)),
-            "control": (lambda: RowGNN(CONTROL_HIDDEN, 0), KEYS),
-            "GNN": (RowGNN, KEYS)}
+def pair_loss(score, rank, gain, copy_step, valid):
+    """Logistic loss on pairs of rows: the row the teacher picks earlier should have the higher score.
+
+    Mean over the pairs of useful picks (gain > MIN_GAIN), the pairs that "order" counts, plus the mean over
+    the pairs of a useful pick and any other row. Near-copies count like all rows, so copy_step is not used."""
+    useful = (rank >= 0) & (gain > MIN_GAIN)
+    wrong = torch.nn.functional.softplus(score[:, None] - score[:, :, None])             # (B, earlier, later)
+    both = useful[:, :, None] & useful[:, None] & (rank[:, :, None] < rank[:, None])
+    rest = useful[:, :, None] & (valid & ~useful)[:, None]
+    return sum(((wrong * p).sum((1, 2)) / p.sum((1, 2)).clamp(min=1)).mean() for p in (both, rest))
+
+
+# network: how to build it, the entries of a part it gets, its loss, the names of its inputs
+NETWORKS = {"MLP": (row_mlp, ("x",), ranking_loss, INPUTS),
+            "control": (lambda: RowGNN(CONTROL_HIDDEN, 0), ("x_graph", *GRAPH), ranking_loss, INPUTS + EXTRA_INPUTS),
+            "GNN": (RowGNN, ("x_graph", *GRAPH), ranking_loss, INPUTS + EXTRA_INPUTS),
+            "pair GNN": (lambda: RowGNN(inputs=INPUTS + EXTRA_INPUTS + PLACE_INPUT), ("x_place", *GRAPH), pair_loss,
+                         INPUTS + EXTRA_INPUTS + PLACE_INPUT)}
 
 
 def row_graph(d, idx, nf, nb, device):
@@ -152,8 +171,19 @@ def diagonal(d, idx, device):
     return (terms * (body >= 0)).sum(2) + get("C_values").double() + float(d["regularization"][0])
 
 
+def place_input(p, batch=560):
+    """PLACE_INPUT (S, n, 1): ln(1 + place) of every row, 0 = largest total coupling."""
+    out = []
+    for s in range(0, len(p["valid"]), batch):
+        valid, body, u, v = (p[k][s:s + batch] for k in GRAPH)
+        total = deliver(*body_factors(body, u, v), valid[..., None].float())[..., 0].masked_fill(~valid, -torch.inf)
+        order = torch.argsort(total, dim=1, descending=True, stable=True)
+        out.append(torch.log1p(torch.argsort(order, dim=1).float()) * valid)
+    return torch.cat(out)[..., None]
+
+
 def load_graph(parts, raw, device, batch=560, checked=32):
-    """Add the graph and the inputs x_graph to the parts of train_row_mlp.load."""
+    """Add the graph and the inputs x_graph and x_place to the parts of train_row_mlp.load."""
     nb = max(d["body_inv_mass"].shape[-1] for d in raw.values())
     error = 0.0
     for robot, scene, p, _ in parts:
@@ -165,6 +195,7 @@ def load_graph(parts, raw, device, batch=560, checked=32):
                                         for a in column]) for column in zip(*chunks))
         keep = p["valid"][..., None]
         p |= dict(body=body, u=u * keep, v=v * keep[..., None], x_graph=torch.cat([p["x"], extra * keep], -1))
+        p["x_place"] = torch.cat([p["x_graph"], place_input(p)], -1)
 
         idx = np.linspace(0, S - 1, checked).astype(int)
         # the recorded float32 inertia is asymmetric by 1e-7, which the elimination turns into up to 1e-4
@@ -189,16 +220,17 @@ def saved(a, b, cluster, samples=10000):
 def report_saved(result, info, groups, seeds):
     cluster = np.array([f"{a} {b} {c} {d}" for a, b, c, d in zip(*(info[k] for k in ("robot", "scene", "solver", "world")))])
     for title, chosen in groups:
-        print(f"\nIterations saved by the GNN, mean [95% interval]: {title} "
+        print(f"\nIterations saved, mean [95% interval]: {title} "
               f"({chosen.sum()} systems, {len(np.unique(cluster[chosen]))} worlds)")
         for model in MODELS:
             for k in BUDGETS:
                 def its(name):
                     names = [f"{name} {model} #{s}" for s in range(seeds)] if name in NETWORKS else [name]
                     return np.mean([result[m][f"it. {k}"][chosen] for m in names], axis=0)
-                line = "".join("   over {} {:+.2f} [{:+.2f}, {:+.2f}]".format(o, *saved(its("GNN"), its(o), cluster[chosen]))
-                               for o in ("MLP", "control", "rho"))
-                print(f"  {model:9s} {k:2d} rows{line}")
+                for net, others in (("GNN", ("MLP", "control", "rho")), ("pair GNN", ("GNN", "MLP", "rho"))):
+                    line = "".join("   over {} {:+.2f} [{:+.2f}, {:+.2f}]".format(
+                        o, *saved(its(net), its(o), cluster[chosen])) for o in others)
+                    print(f"  {model:9s} {k:2d} rows  {net:8s}{line}")
 
 
 def main():
@@ -213,14 +245,15 @@ def main():
     load_graph(parts, raw, args.device)
     print(f"loaded [{time.time() - t0:.0f} s]", flush=True)
     nets = {}
-    for name, (build, keys) in NETWORKS.items():
+    for name, (build, keys, loss_of, _) in NETWORKS.items():
         print(f"{name}: {sum(w.numel() for w in build().parameters())} weights", flush=True)
         for model, robots in MODELS.items():
             for seed in range(args.seeds):
-                nets[f"{name} {model} #{seed}"] = train(parts, robots, seed, args.epochs, args.device, build, keys)
+                nets[f"{name} {model} #{seed}"] = train(parts, robots, seed, args.epochs, args.device, build, keys,
+                                                        loss_of)
     print(f"trained [{time.time() - t0:.0f} s]", flush=True)
     torch.save({m: dict(state=n["model"].state_dict(), mean=n["mean"], std=n["std"],
-                        inputs=INPUTS if n["keys"] == ("x",) else INPUTS + EXTRA_INPUTS)
+                        inputs=next(names for _, keys, _, names in NETWORKS.values() if keys == n["keys"]))
                 for m, n in nets.items()}, args.data / "row_gnn.pt")
     with wp.ScopedDevice(args.device):
         result, info = evaluate(parts, raw, nets, args.device)

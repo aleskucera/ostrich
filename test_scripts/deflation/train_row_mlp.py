@@ -117,7 +117,7 @@ def row_mlp():
                                torch.nn.Linear(HIDDEN, HIDDEN), torch.nn.ReLU(), torch.nn.Linear(HIDDEN, 1))
 
 
-def train(parts, robots, seed, epochs, device, build=row_mlp, keys=("x",)):
+def train(parts, robots, seed, epochs, device, build=row_mlp, keys=("x",), loss_of=ranking_loss):
     """build() makes the network; it is called with the entries keys of a part, the first standardised."""
     chosen = [(p, torch.as_tensor(~test, device=device) & (p["rank"] == 0).any(1))
               for robot, _, p, test in parts if robot in robots]
@@ -140,7 +140,7 @@ def train(parts, robots, seed, epochs, device, build=row_mlp, keys=("x",)):
         if step % (len(x) // batch) == 0:
             order = torch.randperm(len(x), device=device)
         i = order[(step % (len(x) // batch)) * batch:][:batch]
-        loss = ranking_loss(model((x[i] - mean) / std, *(a[i] for a in others))[..., 0], *(a[i] for a in labels), valid[i])
+        loss = loss_of(model((x[i] - mean) / std, *(a[i] for a in others))[..., 0], *(a[i] for a in labels), valid[i])
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -218,11 +218,11 @@ def ranked_rows(score, k):
 def report(result, groups):
     for title, chosen in groups:
         print(f"\n{title} ({chosen.sum()} test systems)")
-        print(f"  {'':19s}   order   top 8  top 16   log K " + "".join(f"{f'it. {k}':>13s}" for k in BUDGETS))
+        print(f"  {'':21s}   order   top 8  top 16   log K " + "".join(f"{f'it. {k}':>13s}" for k in BUDGETS))
         for m, r in result.items():
             share = "".join(f"{np.nanmean(r[k][chosen]):8.1%}" for k in ("order", "top 8", "top 16", "log K"))
             its = "".join(f"{r[k][chosen].mean():8.2f} /{np.percentile(r[k][chosen], 90):3.0f}" for k in (f"it. {b}" for b in BUDGETS))
-            print(f"  {m:19s}{share} {its}")
+            print(f"  {m:21s}{share} {its}")
 
 
 def main():

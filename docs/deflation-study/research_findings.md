@@ -1530,3 +1530,79 @@ This test is not in the repo.
 
 **Next step:** two passes (pick, eliminate, compute the inputs again, pick the rest), for MLP and GNN alike. In the pilot
 (`gnn_research.md`, section 3.3) the second pass helped more than message passing.
+
+## GNN trained on row pairs, with one sorted input (2026-12-30)
+
+Can the GNN of the previous section get closer to the teacher's order without using the teacher's gain as an input? On
+top of df843ef (not committed at the time of writing), RTX 3090 (cuda:0). Script:
+`test_scripts/deflation/train_row_gnn.py`, network "pair GNN". Same teacher, data and split.
+
+**Outcome**
+- **84% of the row pairs in the teacher's order** (GNN 79%, MLP 67%).
+- **Fewer iterations, unlike the first GNN:** 2.92 with 8 rows (GNN 3.09, ρ 3.04) and 1.67 with 16 (1.73, 1.78).
+  With 32 rows ρ stays the best.
+- On a robot it was not trained on, the order is not better than that of the first GNN.
+
+### The two changes
+
+1. **Loss on row pairs** (`pair_loss`). For two rows, the one the teacher picks earlier should get the higher score. All
+   pairs of useful picks (gain > 0.01) count equally, near-copies included. The old loss weighted the picks by their gain
+   and left out near-copies of rows already picked. The new loss is close to what "row pairs in order" measures, so part
+   of the better percentage comes from training on the measure itself.
+2. **One more input per row: its place in a sorted list.** Add up the squared couplings of a row to all other rows, sort
+   the rows by this sum, and give each row its place, as ln(1 + place). The GNN already computes the sum for its
+   messages, so A_F is still not formed. A sort separates rows whose sums are almost equal; a smooth network hardly can.
+
+The network is otherwise the same (18,497 weights, GNN 18,465).
+
+### Results
+
+8,820 held-out systems, trained on all robots, mean of 2 seeds, the engine's float32 solver (cap 26):
+
+| | row pairs in order | top 8 found | it. 8 rows | 16 rows | 32 rows |
+|---|---|---|---|---|---|
+| ρ | 55% | 87.1% | 3.04 | 1.78 | **1.04** |
+| MLP | 67% | 86.4% | 3.11 | 1.73 | 1.11 |
+| GNN | 79% | 87.0% | 3.09 | 1.73 | 1.10 |
+| **pair GNN** | **84%** | **88.5%** | **2.92** | **1.67** | 1.17 |
+| teacher | 100% | 100% | 2.28 | 1.54 | 1.39 |
+
+Iterations saved by the pair GNN (95% interval, resampling the 294 test worlds; seeds not covered):
+
+| rows | over GNN | over MLP | over ρ |
+|---|---|---|---|
+| 8 | +0.17 [+0.12, +0.22] | +0.19 [+0.13, +0.24] | +0.12 [+0.06, +0.18] |
+| 16 | +0.05 [+0.03, +0.08] | +0.06 [+0.03, +0.10] | +0.11 [+0.05, +0.18] |
+| 32 | −0.06 [−0.09, −0.03] | −0.05 [−0.08, −0.02] | −0.12 [−0.15, −0.09] |
+
+**TAROS, trained without it:** 72% of the pairs in order (GNN 73%, MLP 60%), 3.38 iterations with 8 rows (GNN 3.64,
+ρ 3.61).
+
+**Which change does what** (experiment, not in the repo): the loss alone gives 82% and 2.98 iterations with 8 rows, both
+changes 84% and 2.95 in the same run. Most of the saved iterations come from the loss.
+
+### How close can the order get?
+
+If the teacher's gains are disturbed by 0.1% noise at every pick, its order agrees with its own undisturbed order on 94%
+of the pairs; with 1% noise, on 86%. Many rows are almost tied, so 100% is not a realistic target.
+
+### Tried, but not used: inputs that contain the teacher's gain (not in the repo)
+
+| extra inputs | pairs in order | it. 8 rows |
+|---|---|---|
+| place by the teacher's first-step gain | 87% | 2.81 |
+| the same, plus the places after removing the first 1, 2, 4 and 8 rows of that list | 92% | 2.68 |
+
+These run part of the teacher's search: the first two lists already contain its first two picks. The second variant needs
+5 gain evaluations, the teacher 8 for 8 rows, with better picks (2.28). They show what is possible, not what the network
+learned.
+
+No clear help (validation worlds, one seed): row index, random numbers, the other rows of the same contact.
+
+### Limits
+
+- Recorded systems, not rollouts; 2 seeds. Inference time was not measured.
+- The variants were chosen on validation worlds, but the errors of the first GNN were analysed on the test worlds before.
+- The contacts without a body are still in the data.
+
+**Next step:** better inputs that do not use the teacher's gain, above all for robots not seen in training.
