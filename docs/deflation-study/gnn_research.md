@@ -1,488 +1,255 @@
-# GNN research: choosing Z₂ for DPCR
+# GNN research: choosing the contact rows for DPCR
 
-Can a small GNN supply the deflation columns Z₂ that follow the joint/control block Z₁, so that they remove the
-hardest stiff and soft modes together, also when the terrain touches the chassis? Written 2026-12-17, updated
-2026-12-22. This replaces the network output and the loss proposed in `research_findings.md`, "Idea: learned
-coarse vectors Z₂ from a GNN".
+Can a small graph neural network (GNN) choose which contact rows DPCR should eliminate, after the joint and control
+rows? Written 2026-12-17, rewritten 2026-12-30. Short versions of the results: `research_findings.md`. Similar papers:
+`related_works.md`.
 
-**Status (2026-12-22): no-go for a network that picks 8 rows.** Even the best 8 rows a search can find need more
-iterations than ρ top-16, which costs almost nothing to set up (section 3.4). No network is in the engine or
-trained on the new dataset. In the engine: the greedy Kaporin row search. In the repo: a dataset of 35,280 systems and
-the go/no-go script. Full numbers: `research_findings.md`, last section.
+**Status (2026-12-30)**
+- **In the repo, not in the engine:** a row MLP (`train_row_mlp.py`) and two GNNs (`train_row_gnn.py`), all trained on
+  the dataset of 35,280 systems to copy the greedy Kaporin search.
+- **Best network in the repo ("pair GNN"):** 84% of the row pairs in the teacher's order. The best experimental version
+  reaches 87% (one training run, validation worlds only, not in the repo).
+- **Open problem with all network results: the test set contains only turning robots** (section 4.1). On a balanced set,
+  the pair GNN needs as many iterations as the engine's rule ρ with 8 rows (3.01 against 3.00).
+- **Not worth putting into the engine yet.** The best network with 8 rows needs 2.84 iterations. ρ needs 1.80 with 16
+  rows and 1.04 with 32, and costs almost nothing.
 
-**Summary**
-- Z₂ should be **unit vectors on chosen contact rows**, with the Jacobi diagonal recomputed after the elimination.
-  Such a row removes a stiff and a soft mode together. Predicting the entries of Z₂ did clearly worse.
-- **Greedy Kaporin row search** is the best rule found for choosing the rows, and its row selection cannot break the
-  factorization. In the engine it is 1.1–1.9× slower per step than ρ top-8 (8 rows). Its use is as the **training teacher**.
-- **If a network is built, it should output one score per contact row** and learn the teacher's order with a ranking
-  loss. In a pilot this generalised to unseen poses and to an unseen robot.
-- **At runtime use ρ top-16.** It was faster than Kaporin rows in all 9 rollout scenes, at 1 and 64 worlds.
-- **The only case left for smarter selection** is 16 rows with many worlds, where the slowest world decides.
+**What we know**
+- Choose **rows**, not general vectors: one eliminated row removes a stiff and a soft mode together (section 1).
+- **At runtime use ρ top-16.** It was the fastest rule on most of the 9 rollout scenes, at 1 and 64 worlds.
+- Networks copy the order much better if they are trained on row pairs, can compare rows exactly (sorting), are larger,
+  and see more training systems. Other losses, hints and training tricks did not help (section 4).
+- A better order saves few iterations. Most of the room is in turning; when driving straight even the teacher is only
+  slightly better than ρ.
 
 **Notation**
-- A = J M⁻¹ Jᵀ + C. S = the joint/control rows. A_F = the Schur complement on the n active
-  contact rows after eliminating S. c = C + regularization.
-- D = diag of the *current* Schur complement, so it changes with every eliminated row.
-- s_ri = A_ri / √(A_rr A_ii), the normalised coupling of rows r and i, also taken from the
-  current Schur complement. |s| = 1 means the two rows are identical.
-- ρ_r = (A_rr − c_r) / c_r, the stiffness ratio (§4 `sec:z-rho`).
-- "Iterations a / b" = mean / 90th percentile. Hard scenes = stairs, ridge, spike.
+- A = J M⁻¹ Jᵀ + C. S = the joint/control rows, F = the n active contact rows. A_F = the Schur complement on F after
+  eliminating S: A_F = J_F M̂ J_Fᵀ + C with M̂ = M⁻¹ − M⁻¹ J_Sᵀ A_SS⁻¹ J_S M⁻¹. c = C + regularization.
+- s_ri = A_ri / √(A_rr A_ii), the **coupling** of rows r and i in the current Schur complement. |s| = 1: the rows are
+  identical. **Near-copy:** s² > 0.9.
+- ρ_r = (A_rr − c_r) / c_r, the stiffness ratio. "ρ top-k" = eliminate the k rows with the highest ρ, the engine's rule.
+- **Teacher** = the greedy Kaporin search of section 1. **Gain** = the score it gives a row.
+- **Pairs in order** = share of row pairs that a method puts in the teacher's order, among the teacher's picks with a
+  gain above 0.01. **Top 8 found** = share of the teacher's first 8 picks that are in the method's top 8.
+- **Iterations** = mean PCR iterations of the engine's float32 solver (cap 26) on recorded systems with the k best rows
+  of a method eliminated. "a / b" = mean / 90th percentile. Section 3 states where float64 was used.
 
 ---
 
-## 1. Greedy Kaporin row search
+## 1. Greedy Kaporin row search (the teacher)
 
 ### What it is
 
-The Kaporin number measures how far an SPD matrix B of size m is from a multiple of the
-identity, using all eigenvalues instead of only the two extreme ones:
+The Kaporin number measures how far an SPD matrix B of size m is from a multiple of the identity, using all eigenvalues
+instead of only the two extreme ones:
 
     log K(B) = m · log(trace(B) / m) − log det(B)
 
-Take B = D^(-1/2) A_F D^(-1/2), the matrix PCR sees. Its diagonal is 1, so the trace term is
-zero and only −log det(B) is left. Written per eigenvalue this is Σ (λ − 1 − log λ), which
-**penalises both ends of the spectrum**: λ = 1 costs 0, λ = 5 costs 2.4, λ = 1e-5 costs
-10.5. No eigenvectors are needed.
+Take B = D^(-1/2) A_F D^(-1/2) with D = diag(A_F), the matrix PCR sees. Its diagonal is 1, so only −log det(B) is left.
+Per eigenvalue this is Σ (λ − 1 − log λ), which **penalises both ends of the spectrum**: λ = 1 costs 0, λ = 5 costs 2.4,
+λ = 1e-5 costs 10.5. No eigenvectors are needed.
 
 Eliminating row r and recomputing the diagonal lowers log K by exactly
 
     gain(r) = − Σ_{i≠r} log(1 − s_ri²)
 
-Reason: each remaining diagonal entry shrinks by the factor (1 − s_ri²), and the A_rr that
-leaves the diagonal product cancels the A_rr that leaves the determinant. The search is
-then: **pick the row with the largest gain, eliminate it, update, repeat k times.** In words,
-pick the row most strongly coupled to all remaining rows. It is the sequential version of the
-strength rule (§4 `sec:z-strength`), which uses max_i |s_ri| and never updates.
+The search: **pick the row with the largest gain, eliminate it, update all couplings, repeat.** In words, pick the row
+most strongly coupled to all remaining rows. Code: `greedy_kaporin` in `test_scripts/deflation/kaporin_teacher.py`.
 
 ### Why one row removes a stiff and a soft mode
 
 Two contacts pushing the same body: A = [[1+c, 1], [1, 1+c]].
 - Stiff mode (1, 1) with eigenvalue 2 + c, soft mode (1, −1) with eigenvalue c.
 - Eliminate row 1. Row 2 is left with 1 + c − 1/(1+c) ≈ 2c.
-- With the old diagonal 1 + c, PCR still sees ≈ 2c, a soft mode. With the recomputed diagonal
-  it sees exactly 1. Both modes are gone.
+- With the old diagonal 1 + c, PCR still sees ≈ 2c, a soft mode. With the recomputed diagonal it sees exactly 1. Both
+  modes are gone.
 
-So the number of rows needed is roughly the number of independent motions the contacts
-resist, not the number of redundant contacts. The statement "each soft mode needs its own
-dimension" in `research_findings.md` holds only if the diagonal is not recomputed. The engine
-already recomputes it (`deflation_jacobi = "schur"`).
+So the number of rows needed is roughly the number of independent motions the contacts resist, not the number of
+redundant contacts. The engine recomputes the diagonal (`deflation_jacobi = "schur"`).
 
-### How it was programmed
+### In the engine
 
-Offline version (float64):
+`deflation_row_score = "kaporin"` (CUDA only, `src/ostrich/optim/deflation.py`). It builds A_F on all active contact
+rows once per solve, then runs the whole search in one kernel launch.
+- **Valid and safe.** This is ordinary row elimination, so a bad choice costs iterations, not accuracy. A row is
+  accepted only if its current diagonal is ≥ (1 + 1e-3)·c, and the pivots go straight into the factor, so no fallback is
+  needed.
+- **Too slow to run.** Each pick needs all pairs of active rows, k·n² work in total. In rollouts on the RTX 3090, a step
+  with 8 Kaporin rows took 1.1–1.9× as long as with ρ top-8. ρ top-16 was faster than Kaporin rows on all 9 scenes. Its
+  use is as the teacher.
+- In float32 it loses part of its advantage: 10.2 iterations on Jackal flat with 8 rows, 4.9 in float64. Cause not
+  proven.
 
-```python
-def greedy_kaporin(A, k):                  # A = A_F, the joint/control rows already eliminated
-    S, free, rows = A.copy(), np.ones(len(A), bool), []
-    for _ in range(k):
-        d = np.where(free, np.diag(S), 1.0)
-        s2 = S**2 / np.outer(d, d) * np.outer(free, free)   # squared couplings
-        np.fill_diagonal(s2, 0.0)
-        gain = -np.log1p(-s2).sum(axis=1)
-        r = int(np.argmax(np.where(free, gain, -1.0)))
-        S -= np.outer(S[:, r], S[r]) / S[r, r]              # eliminate row r
-        free[r] = False
-        rows.append(r)
-    return rows
-```
+### A cheaper search (prototype, not in the engine)
 
-This listing picks the same rows in the same order as the experiment script (28 of 28
-systems), and the gains add up to the drop in log K to 1e-10.
+Search only the 32 rows with the highest ρ, in one kernel. Float64, stairs scenes, 8 / 16 rows: 2.62 / 1.36 iterations,
+against 2.59 / 1.27 when searching all rows and 3.41 / 1.62 for ρ top-k. Setup + solve in µs, RTX 3090, float32:
 
-**In the engine** (`deflation_row_score = "kaporin"`, CUDA only, `src/ostrich/optim/deflation.py`): build A_F on all
-active contact rows once per solve, then run all rounds in one kernel launch per solve, one thread block per world.
-- A row is accepted only if its current diagonal is ≥ (1 + 1e-3)·c. The search therefore stops by itself when nothing is
-  coupled any more (6.3–7.9 of 8 rows used on average, depending on the scene).
-- The search writes its own pivots into L. Nothing is factorized again, so the fallback of ρ top-k is not needed.
-- log K after the picks matches the float64 search within 0.03%; near-ties are broken differently.
-
-An earlier prototype with 3 launches per round, as for a ρ-pivot, gave the timings on the GTX 1650 below. In float32 it
-needed as many iterations as in float64 with the same evaluation (2.83 / 6 against 2.76 / 5 on hard scenes, 2.15 / 5
-against 2.12 / 5 on easy ones).
-
-### Is joint/control + greedy Kaporin rows a valid DPCR method?
-
-**Yes, mathematically.**
-- The columns are unit vectors, so this is ordinary row deflation. A bad choice of rows costs
-  iterations, not accuracy.
-- The rule uses only A_F. No robot, wheel or terrain assumption enters.
-- E stays well conditioned: a near-copy of a chosen row loses its coupling after the update
-  and is not picked. 90th percentile of the condition number of the scaled E with 8 rows, hard
-  scenes: 4e4, against 2e5 for ρ-pivoting and 3e5 for ρ top-8.
-
-**No, not as the method to run, because of its setup cost.** Each round needs all pairs of active rows: k·n² work in
-total, where ρ-pivoting needs k·n, plus n² stored values. In rollouts on the RTX 3090, 8 Kaporin rows made a step
-1.1–1.9× slower than ρ top-8.
-
-Setup above plain joint/control DPCR, in µs per linear solve, on a **GTX 1650 laptop GPU**
-(medians of 7 repeats, recorded systems, 3-launch prototype):
-
-| scene | worlds | ρ top-8 | ρ-pivoted, 8 | **Kaporin, 8** | ρ-pivoted, 16 | **Kaporin, 16** |
-|---|---|---|---|---|---|---|
-| Jackal stairs | 1 | 34 | 125 | **314** | 216 | **577** |
-| Helhest stairs | 1 | 42 | 148 | **497** | 251 | **906** |
-| TAROS stairs | 1 | 58 | 298 | **756** | 565 | **1415** |
-| Jackal spike | 1 | 40 | 148 | **390** | 278 | **756** |
-| Jackal stairs | 64 | 379 | 1301 | **2931** | 2225 | **4758** |
-| Helhest stairs | 64 | 389 | 1237 | **3403** | 2121 | **5751** |
-| TAROS stairs | 64 | 931 | 4728 | **7589** | 7259 | **11507** |
-| Jackal spike | 64 | 418 | 1226 | **2673** | 2124 | **4366** |
-
-Setup + solve at one world, µs, with the engine's PCR (cap 26, tol = atol = 1e-3, mean of 8
-systems per scene):
-
-| scene | Jacobi PCR | DPCR | + ρ top-8 | + ρ-pivoted, 8 | + Kaporin, 8 |
-|---|---|---|---|---|---|
-| Jackal stairs | 626 | 621 | **542** | 649 | 822 |
-| Helhest stairs | 500 | 541 | **393** | 448 | 803 |
-| TAROS stairs | 944 | 1048 | **788** | 1107 | 1386 |
-| Jackal spike | 1003 | 1090 | **788** | 1076 | 1339 |
-
-- One PCR iteration costs about 40–70 µs at one world on this GPU. Eight Kaporin rows cost 280–700 µs more than ρ top-8,
-  so they would have to save about 6–10 iterations. They save about 0.6 (section 3.1).
-- With 64 worlds the slowest world sets the count, so better rows matter more. On Helhest stairs ρ-pivoting (3450 µs)
-  beat ρ top-8 (3988 µs), but Kaporin (5622 µs) was slower than both. The other 64-world scenes ran to the cap of 26 with
-  every rule, so their times do not compare the rules.
-
-**Cheaper variants**
-- Replace −log(1 − s²) by s². The gain becomes u_rᵀ (Σ_i u_i u_iᵀ) u_r, with u the row
-  written in the robot's 9–18 degrees of freedom, so no pairs are needed. Offline, 8 rows:
-  2.96 / 6 on hard scenes, the same as ρ-pivoting (3.00 / 6). Not timed.
-- Blocks of 4 rows per round: 3.4 / 7, against 2.8 / 5 for one at a time.
-- Searching only a ρ shortlist, and reusing the rows over several Newton iterations: next
-  subsection.
-
-### Faster version: ρ shortlist and one kernel
-
-Prototype of 2026-12-18, not in the engine (the engine version searches all active rows). ρ finds the stiff rows, and the
-greedy search only has to avoid the near-copies among them:
-
-1. Take the 32 contact rows with the highest raw ρ (the score of ρ top-k, already in the engine).
-2. Factor the joint/control rows and build the 32 × 32 matrix of A_F on the shortlist only.
-3. Run all greedy rounds in **one launch**, one thread block per world, with the matrix in
-   shared memory, instead of 3 launches per round. Each pick still updates this small matrix;
-   that is what avoids near-copies.
-4. Factor joint/control + chosen rows together, as for ρ top-k.
-
-**The shortlist costs almost no quality.** Float64, stairs scenes of the three robots, mean /
-p90 iterations:
-
-| candidates | 8 rows | 16 rows |
-|---|---|---|
-| all active rows | 2.59 / 5 | 1.27 / 3 |
-| 32 highest raw ρ | 2.62 / 5 | 1.36 / 3 |
-| 24 highest raw ρ | 2.56 / 5 | 1.39 / 3 |
-| 16 highest raw ρ | 2.74 / 5 | 1.68 / 4 |
-| no search, ρ top-k | 3.41 / 7 | 1.62 / 4 |
-
-**Setup + solve in µs, RTX 3090**, the engine's float32 PCR (cap 26). Setup is the whole
-preconditioner update, so it is not comparable with the GTX 1650 setup table above. Mean of 24
-recorded systems (1 world) or 6 batches (64 worlds):
-
-| rule | Jackal stairs, 1 | Helhest stairs, 1 | TAROS stairs, 1 | Helhest stairs, 64 |
+| rule | Jackal stairs, 1 world | Helhest stairs, 1 | TAROS stairs, 1 | Helhest stairs, 64 |
 |---|---|---|---|---|
 | ρ top-8 | 54 + 433 | 52 + 169 | 77 + 419 | 139 + 709 |
+| Kaporin 8, all rows | 152 + 375 | 230 + 160 | 354 + 390 | 496 + 425 |
+| Kaporin 8, 32-row shortlist | 114 + 408 | 115 + 159 | 173 + 386 | 236 + 415 |
 | ρ-pivoted, 8 (τ = 1e-3) | 122 + 467 | 124 + 159 | 179 + 443 | 278 + 403 |
-| Kaporin, 8, all rows, one kernel | 152 + 375 | 230 + 160 | 354 + 390 | 496 + 425 |
-| **Kaporin, 8, shortlist** | 114 + 408 | 115 + 159 | 173 + 386 | 236 + 415 |
 | **ρ top-16** | **54 + 314** | **54 + 147** | **90 + 264** | **169 + 358** |
-| ρ-pivoted, 16 (τ = 1e-3) | 188 + 327 | 189 + 150 | 286 + 263 | 438 + 291 |
-| Kaporin, 16, shortlist | 133 + 380 | 134 + 148 | 229 + 284 | 304 + 297 |
+| Kaporin 16, 32-row shortlist | 133 + 380 | 134 + 148 | 229 + 284 | 304 + 297 |
 
-- The shortlist halves the setup on Helhest and TAROS stairs, and makes Kaporin about as cheap
-  to set up as ρ-pivoting with 8 rows and cheaper with 16.
-- **ρ top-16 is still faster in total in all four columns** (confirmed in rollouts, see the conclusion). Going from 8 to 16 ρ rows adds
-  2–13 µs of setup at one world; choosing 8 rows well adds about 60–95 µs.
-- Jackal and TAROS stairs with 64 worlds are left out: they ran to the cap with practically
-  every rule.
-
-**Reusing the rows over Newton iterations does not pay off.** Keeping the rows and only
-refactoring is cheap (about 30 µs on Jackal and Helhest, 55 µs on TAROS, one world), but the
-rows go stale: only 9–42% of the rows chosen at the first iteration of a step are chosen again
-at the ninth. A likely reason is that c changes between iterations (by more than 10× on 2–55%
-of the rows, depending on the scene). Float64, stairs, search over all rows:
-
-| rows chosen | iterations |
-|---|---|
-| Kaporin 8, every iteration | 2.80 / 6 |
-| Kaporin 8, every 4th iteration | 3.38 / 7 |
-| Kaporin 8, once per step | 6.18 / 12 |
-| ρ top-8, every iteration | 3.46 / 7 |
-| ρ top-16, every iteration | 1.86 / 4 |
-
-(This table uses a different sample of systems than the shortlist table.)
-
-**Open points**
-- The shortlist version was only timed on recorded stairs systems. It refactors all rows at the end, and that failed for 2
-  worlds in 6 batches with 16 rows on Jackal stairs. An engine version should extend the first factor, as the full search
-  does now; then it needs no fallback and saves at most about 20–50 µs at one world.
-- In float32 the Kaporin rows lose part of their advantage: 8 rows on Jackal flat need 10.2 iterations in the engine, 4.9
-  in float64. Cause not proven (`research_findings.md`, last section).
-
-### Conclusion
-
-Use the search offline, as a reference for other rules and as the teacher of a network. At runtime prefer **ρ top-16**
-(`deflation_strength_rows = 16`, `deflation_row_score = "rho"`). In rollouts of the 9 wheeled scenes it was faster than
-Kaporin rows everywhere, and faster than ρ top-8 on 6 of 9 scenes at both 1 and 64 worlds. On Jackal with 64 worlds it is 5–7%
-slower than ρ top-8 and causes more fallbacks. Ridge and spike were tested on recorded systems only (section 3.4).
+- The shortlist halves the setup, but **ρ top-16 is still faster in total in all four columns.**
+- Reusing the rows over several Newton iterations does not pay off: only 9–42% of the rows chosen at the first iteration
+  of a step are chosen again at the ninth. Chosen once per step, 8 Kaporin rows need 6.2 iterations instead of 2.8
+  (float64).
 
 ---
 
-## 2. Recommended GNN approach
+## 2. The networks in the repo
 
-How to build the network if the idea is taken up again. See "Is it worth building?" first.
+### Output
 
-### Prediction target
+**One score per active contact row, in one pass.** The k rows with the highest scores are eliminated. Predicting the
+entries of general vectors, or eigenvectors, did clearly worse (section 3.2).
 
-**One score per active contact row.** Z₂ = unit vectors on the rows with the highest scores;
-the engine then factors, projects and recomputes the diagonal as for ρ rows.
+### Graph and messages
 
-Not recommended, each tested in section 3.2:
-- **The entries of Z₂.** A soft mode needs an almost exact column: capturing 99% of a mode
-  with λ = 1e-5 still leaves λ ≈ 1e-3. A unit vector is exact by construction.
-- **Eigenvectors**, also with a loss on span(Z₂). Works for stiff modes, misleading for soft
-  ones for the same reason.
-- **Weights on body motions**, Z₂ = diag(w) J T. Cannot represent "one contact up, its
-  neighbour down" when both contacts have nearly the same row of J.
+The graph has two kinds of nodes, contact rows and bodies. Information goes row → body → body → row, which is the
+structure of A_F. With u_r = J_rᵀ / √(A_F)_rr and a message φ_i from every row i, a row receives exactly
 
-A GNN also gives nearly identical contacts nearly identical outputs, so it cannot produce the
-entries (1, −1) of a soft mode. Row selection avoids this: pick one of the two, drop the other.
+    message(r) = Σ_{i≠r} s_ri² φ_i
 
-### Architecture
+that is, it hears the rows it is strongly coupled to. Computed over the bodies, this never forms A_F.
+- **The body → body step is needed.** After eliminating the joints, rows on different bodies are coupled. They carry
+  44–82% of the squared coupling on flat, surface and stairs, 13–26% on ridge.
+- Squares do not change when a friction axis flips its sign.
+- Body nodes carry no features of their own (decision of 2026-12-30). 3 rounds, 32 numbers per row.
 
-**Graph: bipartite, contact rows ↔ motions.** Row nodes are the active contact rows. In the
-original A the other side is the bodies. After the joint/control elimination the bodies are no
-longer independent, so the other side becomes the robot's remaining motions (9 for Helhest, 10
-for Jackal, 18 for TAROS). It is still the structure of J M̂ Jᵀ, with M̂ the inverse mass matrix
-after the elimination.
+### Inputs
 
-**Message: squared couplings.** With u_r the normalised row in motion space (s_ri = u_r · u_i,
-ignoring c):
+15 dimensionless numbers per row: log ρ, log of the diagonal over the world mean, friction flag, second-tangent flag,
+rotational share, log share of ‖b‖, and row count, count of stiff rows and largest ρ over three groups (same kind on the
+body, body, world). No pose, terrain or robot label. The GNNs also get log ρ and the diagonal ratio from A_F, and the
+pair GNN one more (next table).
 
-    message(r) = Σ_i s_ri² φ(h_i)  =  u_rᵀ [ Σ_i φ(h_i) u_i u_iᵀ ] u_r
+| network | inputs | loss | weights | pairs in order | it. 8 rows | 16 rows |
+|---|---|---|---|---|---|---|
+| ρ top-k | – | – | – | 55% | 3.04 | 1.78 |
+| MLP | 15 | teacher's picks | 1,601 | 67% | 3.11 | 1.73 |
+| control: GNN without messages, same size | 17 | teacher's picks | 18,474 | 70% | 3.12 | 1.71 |
+| GNN | 17 | teacher's picks | 18,465 | 79% | 3.09 | 1.73 |
+| **pair GNN** | 17 + place by total coupling | row pairs | 18,497 | **84%** | **2.92** | **1.67** |
+| teacher | – | – | – | 100% | 2.28 | 1.54 |
 
-- The right-hand side is row → motions → row and never forms A.
-- Squares do not change when a friction axis flips its sign, or with the choice of world or
-  body frame.
-- The two forms cost about the same when n ≈ (number of motions)², i.e. about 80–320 rows.
-  At today's 60–200 rows the pairwise form is fine. The bipartite form pays off for more
-  contacts.
+8,820 test systems, **turning worlds only**, 2 training runs each. Section 4.1 has balanced numbers for ρ, the pair GNN
+and the teacher.
 
-**Inputs per row**, all dimensionless: log₁₀ ρ, a flag normal / friction, and the coupling
-summaries Σ s², gain, max s². No pose, terrain, wheel or robot label, so that the network
-cannot tie itself to one robot or to driving upright.
-
-**Also give it the right-hand side b** (idea of 2026-12-22, not tested; the pilot did not have it). ρ and Kaporin look only
-at A, but the iteration count also depends on b: a bad mode that b hardly contains does not need a row. The engine knows b
-before it chooses the rows (`base_engine.py`, `_solve`: `compute_linear_system`, then `preconditioner.update`), and PCR starts
-from x = 0, so b is the starting residual. The dataset stores b for every system.
-- **Use the reduced b**, which is what PCR solves for: b_F − A_FS A_SS⁻¹ b_S, scaled per row, β_r = b_r / √A_rr. Update it with
-  A_F after each pass.
-- **Per row:** |β_r| / ‖β‖. **Global:** log₁₀ of ‖b_F‖ over the stopping threshold max(tol·‖b‖, atol). A small value means that
-  few or no rows are needed.
-- **Per pair:** s_ri β_r β_i. Flipping a friction axis changes the sign of both s_ri and β, so β alone must enter as |β_r|, but
-  this product does not change. Its sum also has the cheap form Σ_i s_ri β_r β_i φ(h_i) = β_r u_rᵀ [ Σ_i φ(h_i) β_i u_i ].
-- **It needs a teacher that sees b.** The order of the greedy Kaporin search does not depend on b, so with those labels the
-  network has nothing to learn from it. Use rows found by search on the true iteration count (section 3.4).
-- **Adjoint:** its right-hand side is different. With `adjoint.reuse_deflation_factor` it reuses the rows chosen for the forward
-  b, which can cost iterations but not correctness.
-
-**Layers** (as in the pilot): encoder MLP, 3 message-passing rounds with a residual update and
-the mean over all rows as global context, readout MLP to one score. Hidden size 32.
-
-**Selection in passes.** Pick 4 rows, eliminate them, recompute the inputs from the updated
-A_F, pick 4 more with the same network. Within a pass, skip a row with s² > 0.9 to one already
-picked. The second pass mattered more than message passing (section 3.3).
-
-**Baseline to keep:** the same network with zero message-passing rounds (an MLP on the same
-inputs). In the pilot it was almost as good.
+**Place by total coupling:** add up s_ri² over all other rows, sort the rows by this sum, and give each row its place as
+ln(1 + place). The GNN already computes the sum for its messages.
 
 ### Loss
 
-Ranking loss on the teacher's order t₁, t₂, …, t_T (Plackett–Luce, a sequence of softmax
-choices), with z = the scores:
+**Teacher's picks** (MLP, control, GNN): a ranking loss on the order t₁, t₂, … (Plackett–Luce). With z = the scores,
 
-    L = − (1/T) Σ_j [ z_{t_j} − log Σ_{i ∈ R_j} exp(z_i) ]
+    L = − Σ_j w_j [ z_{t_j} − log Σ_{i ∈ R_j} exp(z_i) ],   w_j = gain of pick j, normalised
 
-R_j = the rows still available at step j: not yet chosen, and not a near-copy (s² > 0.9) of a
-chosen row. Without the second condition the network is punished for picking the other half
-of a pair, which is equally good.
+R_j = the rows still available at pick j: not yet chosen, and not a near-copy of a chosen row. Without the second
+condition the network is punished for picking the other half of a pair.
 
-- No eigenvectors, and no gradient through PCR or a Cholesky factorization.
-- It cannot collapse to "change nothing", as the first learned preconditioner did
-  (`docs/learned_preconditioner_feasibility.md`): some row must always rank first.
+**Row pairs** (pair GNN): of two rows, the one the teacher picks earlier should get the higher score,
 
-### Training process
+    L = mean over pairs of log(1 + exp(z_later − z_earlier))
 
-1. **Record systems**: done. `test_scripts/deflation/record_row_dataset.py`, 35,280 raw systems of Jackal, Helhest and TAROS
-   on flat, surface, stairs, back, tip, ridge and spike (Newton iterations 2, 6 and 15), in
-   `data/baselines/row_selection/` (git-ignored). Each system is tagged with the solver that drove the rollout: Kaporin 8, ρ 16
-   or the default Jacobi PCR.
-2. **Label offline** in float64: eliminate the joint/control rows, run the greedy Kaporin search, store the order of the
-   first k rows and their gains. Weight the loss by the gain, since left/right contacts often tie.
-   If b is an input, label with the search on the true iterations instead (engine's float32 solver), averaged over a few small
-   changes (about 1%) of the same b. Otherwise the labels contain luck: with 1% noise on b the best 8 rows found went from 1.59
-   to 2.14 iterations.
-3. **Make one training example per pass**: the original A_F with rows 1–4 as labels, and A_F
-   after eliminating rows 1–4 with rows 5–8 as labels.
-4. **Train**: AdamW, learning rate 3e-3 with cosine decay, batch 128, 50 epochs. At most a few
-   minutes per network on the laptop GPU.
-5. **Hold out a whole robot and whole poses**, not random systems, because neighbouring Newton iterations are nearly
-   identical. Report results per driving solver: a deployed network drives a DPCR solver, and the Jacobi-driven systems are
-   harder.
-6. **Judge by** PCR iterations (mean, p90, share at the cap) with the engine's float32 solver,
-   then by ms per step. Not by the loss.
+over all pairs of useful picks (gain > 0.01), plus the same over pairs of a useful pick and any other row. All pairs
+count equally, near-copies included. This is close to what "pairs in order" measures.
 
-To try after the pilot: second-pass examples that start from the network's own first picks
-instead of the teacher's, so that it learns to correct its mistakes, and 16 rows.
+### Training
 
-### Is it worth building?
+AdamW, learning rate 3e-3 with cosine decay, batch 256, 30 epochs, 2 seeds. Labels: `kaporin_teacher.py`, float64. Every
+4th world is held out. A second model is trained without TAROS, to test on an unseen robot.
 
-**Not with 8 rows, and probably not with 16 at one world.**
-- **The go/no-go test failed for 8 rows** (section 3.4): the best 8 rows found need 0.5 more iterations than ρ top-16.
-- **Little room with 16 rows.** The best 16 rows save 0.27 iterations over ρ top-16, 0.54 on hard systems, and the teacher
-  itself already saves 0.44 on hard ones. One iteration costs 40–70 µs at one world (GTX 1650).
-- **The inputs are not free.** Estimated from the measured parts (building G plus two gain rounds, GTX 1650): 120–260 µs at one
-  world, without the network itself. At 64 worlds the estimate is equal to or above 8 ρ-pivots in all four scenes.
-- **Where it could still win:** many worlds, where the slowest one decides, and larger robots or piles of contacts.
+### Cost
 
-Suggested order, if the idea is taken up again:
-1. Kaporin with 16 rows and the shortlist in the engine, 64 worlds, against ρ top-16. If the teacher does not win there, a network
-   will not either. ρ-pivoting with a fixed 16 rows (τ ≈ 0) needs no new code and belongs in the same comparison.
-2. Explain the systems that stay at the cap with every rule (section 3.1). They set the time with many worlds, and no choice of
-   rows fixes them.
-3. Repeat the go/no-go test on the Jacobi-driven systems and on a larger robot (the Jackal train).
-4. Only then train a network. Start with the MLP.
+- MLP including its inputs, Warp in a CUDA graph: 40–46 µs at one world, 61–70 µs at 64 (`research_findings.md`). The ρ
+  score takes about 2 µs.
+- No inference time has been measured for a GNN. Its inputs need the joint/control factor and M̂. If a network needs
+  every pair coupling, A_F has to be formed as well, as for the Kaporin search.
 
 ---
 
-## 3. Offline results
+## 3. Offline results from before the networks (2026-12-17 to 22)
 
-**Data (sections 3.1–3.3, before the new dataset).** 21 scenes: Jackal, Helhest, TAROS × flat, stairs, surface, back (upside down), tip
-(rolled by 110°), ridge (chassis on a narrow box), spike (a thin box between the wheels). One
-rollout of 1.2 s per scene, 600–960 recorded systems each.
+**Data (sections 3.1–3.3).** 21 scenes: Jackal, Helhest, TAROS × flat, stairs, surface, back (upside down), tip (rolled
+by 110°), ridge (chassis on a narrow box), spike (a thin box between the wheels). One short rollout per scene. Hard
+scenes = stairs, ridge, spike. Scripts and recordings are not in the repo.
 
-**Method.** Unless stated otherwise: float64, joint/control rows eliminated exactly, PCR on
-A_F until the residual is 1e-3 of the reduced right-hand side, cap 60. **These counts are lower
-than the engine's**; section 3.1 is the link between the two.
+**Method.** Unless stated otherwise: float64, PCR on A_F until the residual is 1e-3 of the reduced right-hand side, cap
+60. These counts are lower than the engine's.
 
 ### 3.1 The engine's float32 solver against float64, same rows
 
-212 systems from the hard scenes, one at a time, the engine's `DeflatedPCRSolver` (cap 26).
-The float64 column uses the same rows and the same stopping threshold.
+212 systems from the hard scenes, the engine's `DeflatedPCRSolver` (cap 26):
 
-| rows after joint/control | float32 mean / p90 | at cap | float64 mean / p90 | ≥ 26 |
-|---|---|---|---|---|
-| Jacobi PCR, no deflation | 15.4 / 26 | 41% | – | – |
-| none (DPCR) | 9.7 / 26 | 12% | 9.3 / 22 | 7% |
-| ρ top-8 | 5.4 / 14 | 7% | 3.8 / 8 | 0% |
-| ρ-pivoted, 8 | 5.2 / 17 | 8% | 2.8 / 5 | 0% |
-| **Kaporin, 8** | **4.8 / 12** | 7% | **2.7 / 5** | 0% |
-| ρ-pivoted, 16 | 3.9 / 12 | 7% | 1.9 / 3 | 0% |
-| **Kaporin, 16** | **3.7 / 7** | 7% | **1.6 / 3** | 0% |
+| rows after joint/control | float32 mean / p90 | at cap | float64 mean / p90 |
+|---|---|---|---|
+| none (DPCR) | 9.7 / 26 | 12% | 9.3 / 22 |
+| ρ top-8 | 5.4 / 14 | 7% | 3.8 / 8 |
+| Kaporin, 8 | 4.8 / 12 | 7% | 2.7 / 5 |
+| Kaporin, 16 | 3.7 / 7 | 7% | 1.6 / 3 |
 
-- **About 7% of the systems stay at the cap whatever rows are chosen** (14 of 212 with 16
-  Kaporin rows; 13 on Jackal, 1 on TAROS). In float64 the same rows converge in a few
-  iterations.
-- Likely cause: rounding. In these systems ε·‖|A_F||x|‖/‖b‖ is about 600 times larger than in
-  the others (median 4e-5 against 6e-8), and the residual ends at about 3e-3. That estimate
-  alone is below the tolerance, so the cause is not proven.
-- Without those 14: ρ top-8 4.1 / 9, ρ-pivoted 3.9 / 8, Kaporin 3.5 / 8 with 8 rows; 2.5 / 6
-  and 2.1 / 4 with 16. The order of the rules holds, the gaps are smaller than in float64.
+**About 7% of the systems stay at the cap whatever rows are chosen**, 13 of the 14 on Jackal. In float64 the same rows
+converge in a few iterations. Rounding is the likely cause, not proven.
 
-### 3.2 What to predict, and which loss
+### 3.2 What to predict
 
-**Type of output.** 87 hard systems, same number of columns k in the first five rows (median
-15). Learned quantities were optimised directly for each system, an upper bound for a network.
+**Type of output.** 87 hard systems, the same number of columns k (median 15) in the first four rows. Learned quantities
+were optimised directly for each system, an upper bound for a network.
 
-| Z₂ | iterations |
+| eliminated or deflated | iterations |
 |---|---|
-| none | 10.3 / 23 |
 | 3 motions per body (`stiffness_from_bodies`) | 4.9 / 13 |
 | free entries of Z₂ | 5.2 / 13 |
 | top ρ rows | 2.0 / 3 |
 | **greedy Kaporin rows** | **1.4 / 3** |
-| learned weight per row, diag(w) J T | 4.7 / 12 |
-| learned weight and preconditioner per row, Kaporin loss | 3.4 / 6 |
+| learned weight per row on body motions | 4.7 / 12 |
 | 8 rows only: top ρ | 4.4 / 11 |
 | 8 rows only: greedy Kaporin | 3.0 / 8 |
 
-**Loss.** 218 hard systems, about 40 candidate Z₂ each. Does the loss order them like the real
-iteration count?
+- A soft mode needs an almost exact column: capturing 99% of a mode with λ = 1e-5 still leaves λ ≈ 1e-3. An eliminated
+  row is exact.
+- **Training directly on iterations did not work.** A loss on the residual after 4 unrolled PCR steps ranked finished
+  candidates best, but it overfitted to its right-hand sides and picked bad rows (7.7 iterations).
 
-| loss | rank correlation | iterations of the candidate it picks (best possible 1.8) |
-|---|---|---|
-| span of the outlier eigenvectors | 0.43 | 3.4 |
-| trace, soft end only | 0.52 | 4.5 |
-| trace, stiff end only | 0.07 | 6.2 |
-| trace, both ends | 0.61 | 4.1 |
-| log condition number | 0.48 | 4.1 |
-| Kaporin number | 0.48 | 4.2 |
-| residual after 4 unrolled PCR steps | 0.77 | 2.3 |
-
-- Unrolled PCR ranks finished candidates best, but as a training signal it did not work: it
-  overfitted to the right-hand sides it was given (6.2–7.1 iterations from a start of 4.9), and
-  rows picked with it were bad (7.7).
-- The Kaporin number ranks arbitrary Z₂ only moderately. It is good **for choosing rows with a
-  recomputed diagonal**, which is how it is used here.
-
-**Rules for choosing 8 and 16 rows** (212 hard and 279 easy systems):
+**Rules for choosing rows** (212 hard and 279 easy systems):
 
 | rule | hard, 8 rows | hard, 16 rows | easy, 8 rows |
 |---|---|---|---|
-| none | 10.1 / 25 | 10.1 / 25 | 4.5 / 8 |
 | ρ top-k | 4.0 / 9 | 2.1 / 4 | 2.1 / 4 |
 | ρ top-k, near-copies skipped | 3.5 / 6 | 2.8 / 6 | 2.5 / 6 |
 | ρ-pivoted | 3.0 / 6 | 1.9 / 4 | 2.5 / 6 |
-| coupling gain, one round, near-copies skipped | 3.7 / 8 | 2.8 / 5 | 2.4 / 6 |
-| coupling gain, blocks of 4, near-copies skipped | 3.4 / 7 | 1.8 / 3 | 2.5 / 6 |
+| gain, scored once, near-copies skipped | 3.7 / 8 | 2.8 / 5 | 2.4 / 6 |
+| gain, updated after every 4 rows, near-copies skipped | 3.4 / 7 | 1.8 / 3 | 2.5 / 6 |
 | **greedy Kaporin** | **2.8 / 5** | **1.5 / 3** | 2.1 / 5 |
-
-A local search that swaps rows using the true right-hand side reaches 2.2 / 4 with 8 rows on
-hard scenes. Little room is left above the greedy choice.
 
 ### 3.3 Pilot network
 
-8 rows. Trained on **Jackal and Helhest in normal driving only** (flat, stairs, surface).
-TAROS and the unusual poses were never seen. The network gets the pairwise s² as message
-weights (the left-hand form in section 2). Two seeds averaged; differences of about 0.2 are
-noise.
+8 rows, trained on Jackal and Helhest in normal driving only, tested on unseen poses and on TAROS. Two seeds;
+differences of about 0.2 are noise.
 
 | method | ridge + spike, seen robots | TAROS, hard | TAROS, easy | back + tip, seen robots |
 |---|---|---|---|---|
 | ρ top-8 | 2.7 / 5 | 6.1 / 12 | 2.5 / 4 | 1.7 / 3 |
-| ρ-pivoted | 2.2 / 4 | 3.9 / 8 | 2.2 / 4 | 1.5 / 3 |
 | greedy Kaporin (teacher) | 2.1 / 3 | 3.7 / 7 | 2.2 / 4 | 1.4 / 3 |
 | MLP, one pass | 2.8 / 5 | 4.9 / 9 | 2.6 / 5 | 2.1 / 6 |
 | GNN, one pass | 2.8 / 5 | 4.2 / 8 | 2.0 / 5 | 2.1 / 5 |
 | MLP, two passes of 4 | 2.4 / 4 | 4.1 / 8 | 2.2 / 4 | 1.5 / 3 |
 | **GNN, two passes of 4** | **2.4 / 4** | **3.7 / 8** | **2.0 / 5** | **1.5 / 3** |
 
-Trained on all poses of the two robots (3444 systems), two passes:
-
-| method | ridge + spike, seen robots | TAROS, hard | TAROS, easy | back + tip, seen robots |
-|---|---|---|---|---|
-| MLP | 2.3 / 4 | 3.9 / 8 | 2.0 / 4 | 1.5 / 3 |
-| GNN | 2.3 / 4 | 3.9 / 8 | 2.1 / 5 | 1.5 / 3 |
-
-For this second table ridge, spike, back and tip come from the same rollouts as the training
-systems, so only the TAROS columns test generalisation.
-
-**Findings**
-1. **It generalises.** Trained on normal driving alone, the two-pass GNN is close to the
-   teacher on chassis contact, rollover and the unseen robot.
-2. **Updating between passes matters more than message passing.** One to two passes gains up to
-   0.8 iterations; MLP to GNN gains at most 0.4 with two passes, and nothing when trained on
-   all poses.
-3. **It does not beat ρ-pivoting in iterations.** Any advantage has to come from setup time,
-   which has not been measured for a network.
+- **Two passes** (pick 4, eliminate, compute the inputs again, pick 4) gained up to 0.8 iterations, message passing at
+  most 0.4. Not repeated on the new dataset: put aside on 2026-12-30 in favour of better one-pass networks.
+- It did not beat ρ-pivoting in iterations (2.2 / 4, 3.9 / 8, 2.2 / 4, 1.5 / 3).
 
 ### 3.4 Go/no-go test on the new dataset (2026-12-22)
 
-672 DPCR-driven systems, 32 per robot and scene, the engine's float32 solver, 1% noise on the right-hand side.
-"Oracle" = the best rows found by a local search on each system's true iteration count
-(`test_scripts/deflation/row_selection_oracle.py`). Hard = plain DPCR needs at least 8 iterations.
+672 DPCR-driven systems, the engine's float32 solver, 1% noise on the right-hand side. "Oracle" = the best rows found by
+a local search on each system's true iteration count (`test_scripts/deflation/row_selection_oracle.py`). Hard = plain
+DPCR needs at least 8 iterations.
 
 | rows | all, mean | hard, mean / p90 | slowest of 64 worlds |
 |---|---|---|---|
@@ -493,17 +260,283 @@ systems, so only the TAROS columns test generalisation.
 | Kaporin, 16 | 1.52 | 1.72 / 3 | **3.4** |
 | oracle, 16 | 1.37 | 1.62 / 2 | 4.0 |
 
-- **8 rows: no-go.** The oracle needs 0.50 more iterations than ρ top-16 (95% interval 0.36–0.64).
+- **8 rows: no-go.** The oracle needs 0.50 more iterations than ρ top-16 (95% interval 0.36–0.64). The networks were
+  trained anyway, to learn whether the order can be copied.
 - **16 rows: little room.** The oracle saves 0.27 iterations (0.13–0.41), on hard systems 0.54 (0.26–0.82).
-- Limits: a local search, so slightly better rows may exist; "slowest of 64" is resampled, not a rollout; the harder
-  Jacobi-driven systems were not tested.
+- Limits: a local search, so slightly better rows may exist; the harder Jacobi-driven systems were not tested.
 
-### 3.5 Limits of sections 3.1–3.3
+---
 
-- One short rollout per scene; neighbouring systems are similar.
-- The network was evaluated in float64 only, not with the engine's solver.
-- Timings are from a laptop GPU and from recorded systems, not from a running simulation.
-- Section 3.1 covers only the hard scenes.
-- The definition and use of the Kaporin number are from memory, and the literature was not
-  searched for this row rule, so no novelty claim should be made yet.
-- The scripts, recordings and trained networks of these sections are not in the repo.
+## 4. Improving the GNN: what helped and what did not (2026-12-30)
+
+More than 100 trained networks in three steps: the first GNN against the MLP, new inputs, then new losses, training,
+sizes and structures. RTX 3090 (cuda:0). Goal: move the order closer to the teacher's, without more passes.
+
+**Rule from the second half on: no input may use the teacher's gain**, because that runs part of the teacher's search
+and hands the network the result. The gain may still be a training target. Results that break the rule are marked.
+
+### Overview
+
+Change in "pairs in order" on validation worlds, each against the same network without the change. Two runs of the same
+network differed by up to 0.7 points with the loss on row pairs (up to 2 with the old loss), so changes below about 1
+point mean little.
+
+| helped | points |
+|---|---|
+| messages between rows (GNN against a network of the same size without them, turning test worlds) | +9 |
+| extra training systems made from recorded ones (part of it may be the longer training) | +1 to +2 |
+| place by total coupling as an input | +2 to +3 |
+| loss on row pairs | +2 to +3 |
+| learned sorting and learned coupling curve, together | +2 |
+| twice the width (64) | +1 to +2 |
+| more rounds (5–6 instead of 3) | +1 |
+| elimination in the network's own order | +1 |
+| 3× longer training | +1 |
+
+| did not help | points |
+|---|---|
+| random numbers or the row's index as an input | 0 to +1 |
+| averaging the weights over training, normalised layers | 0 |
+| loss that stresses hard pairs, early picks or the border of the top 8; mixing in the old loss | −1 to 0 |
+| the teacher's gains as extra training targets | −0.5 |
+| applying the loss after every round | −0.6 |
+| comparing every two rows directly in the last layer | +0.3 |
+| four times the width (128) instead of twice | 0 |
+| skipping near-copies of picked rows with a fixed rule | better with 8 rows, worse with 16 |
+
+### 4.1 The test set contains only turning robots
+
+In the dataset, worlds with an even number drive straight and odd ones turn (`variation` in `record_row_dataset.py`).
+Both training scripts hold out worlds 3, 7, 11, 15, 19 and 23, which all turn. **Every network result in section 2 and
+in `research_findings.md` therefore holds for turning only.** Two thirds of the training worlds drive straight, none of
+the test worlds do.
+
+Iterations on balanced validation worlds (2, 5, 10, 13, 18, 21). The networks were trained again on worlds 1, 4, 6 and 7
+of every 8, one run each, with small differences to the repo script (warm-up, gradient clipping):
+
+| | 8 rows: straight | turning | both | 16 rows: straight | turning | both |
+|---|---|---|---|---|---|---|
+| ρ top-k | 2.86 | 3.14 | 3.00 | 1.81 | 1.80 | 1.80 |
+| pair GNN | 3.00 | 3.01 | 3.01 | 1.95 | 1.73 | 1.84 |
+| best version (section 4.6) | 2.91 | **2.76** | **2.84** | 1.82 | **1.65** | **1.74** |
+| teacher | 2.69 | 2.36 | 2.53 | 1.75 | 1.54 | 1.65 |
+
+- **The networks help when turning and not when driving straight.** There even the best version is not better than ρ.
+- **There is little to gain when driving straight:** the teacher saves 0.17 iterations over ρ with 8 rows and 0.06 with
+  16, against 0.78 and 0.26 when turning.
+- The MLP and the first GNN were not measured when driving straight.
+- With 32 rows ρ needs 1.04 iterations, the best version 1.14 and the teacher 1.39 (it stops when no gain is left).
+
+**Which worlds the other tables use**
+- *Turning test:* worlds 3, 7, …, the held-out worlds of the repo scripts.
+- *Straight validation:* worlds 2, 6, …, used to choose variants before the flaw was found.
+- *Balanced validation:* as above.
+
+Compare numbers only within one table.
+
+### 4.2 Where the wrong pairs were, and how close one can get
+
+Wrong pairs of the first GNN (turning test):
+
+| pairs | share of all pairs | in order | share of the errors |
+|---|---|---|---|
+| one row is picked after a near-copy of it | 12% | **49%** | 27% |
+| the two rows are near-copies of each other | 3% | 82% | 2% |
+| no near-copies involved | 85% | 82% | 71% |
+
+- **For rows picked after their near-copy the network was guessing.** It gives almost identical rows almost identical
+  scores, and the old loss left these pairs out.
+- **100% is not realistic.** Many gains are almost tied: with 0.1% noise on its gains the teacher keeps its own order on
+  only 94% of the pairs, with 1% noise on 86%.
+
+### 4.3 Inputs
+
+Straight validation, width 32, 3 rounds, loss on row pairs. Without extra inputs: 79.0%.
+
+| extra input | uses the gain | pairs in order |
+|---|---|---|
+| **place by total coupling (in the repo)** | no | **82.4%** |
+| leverage scores: what is left of a row given all other rows, for four regularizations | no | 81.3% |
+| place by ρ | no | 80.4% |
+| sum and maximum of the squared couplings, number of near-copies | no | 80.2% |
+| random number | no | 79.8% |
+| index of the row | no | 79.0% |
+| ρ and gain of the other rows of the same contact | yes | 79.8% |
+| the gain itself | yes | 80.0% |
+| place by gain | yes | 86.0% |
+| gain, remainder and place after eliminating the rows in the order of their gain | yes | 87.3% |
+| places by gain after removing the first 1, 2, 4 and 8 rows of that order | yes | 90.7% |
+| all inputs together, width 64 | yes | 92.9% |
+
+- **A place is worth much more than the value it comes from** (gain 80%, place by gain 86%). Ordering needs comparisons,
+  and many values differ by less than 1%. A sort separates them, a smooth network hardly can.
+- It is not a rounding effect: computed in float32 the place by gain works as well (86.0%), with 0.1% noise it still
+  gives 84.1%, with 1% noise 81.1%.
+
+**On the turning test**, trained on all robots, 2 runs each:
+
+| network | uses the gain | pairs in order | it. 8 rows | 16 rows | TAROS, unseen: pairs in order |
+|---|---|---|---|---|---|
+| first GNN | no | 79% | 3.12 | 1.71 | 73% |
+| + loss on row pairs | no | 82% | 2.98 | 1.69 | 72% |
+| **+ place by total coupling = pair GNN** | no | **84%** | **2.95** | **1.67** | 73% |
+| + place by gain instead | yes | 87% | 2.81 | 1.66 | 81% |
+| + place by gain, before and after removing 1, 2, 4, 8 rows | yes | 92% | 2.68 | 1.64 | 90% |
+| MLP with the same 5 places | yes | 90% | 2.87 | 1.70 | 88% |
+| all inputs, width 64 | yes | 94% | 2.51 | 1.58 | 91% |
+| teacher | – | 100% | 2.27 | 1.55 | 100% |
+
+- **Why the gain was ruled out.** The top row of the first list is the teacher's first pick, and the top row of the
+  second list its second. The 5 places need 5 gain evaluations; the teacher needs 8 to pick 8 rows, and its picks are
+  better.
+- What it does show: with the right information, a one-pass network can order rows very well, also on an unseen robot.
+  So the missing part is information, not the one-pass form.
+- **Without any learning:** sorting by the first gain gives 75% and 3.55 iterations with 8 rows. This is worse than ρ
+  (3.05), because it picks copies.
+
+### 4.4 Loss
+
+First step, on the first GNN (straight validation, width 32):
+
+| loss | pairs in order | top 8 found |
+|---|---|---|
+| teacher's picks, weighted by gain, near-copies left out (old) | 76.9% | 80.3% |
+| the same, near-copies included | 77.1% | 81.7% |
+| the same, all picks weighted equally | 72.4% | 83.3% |
+| **row pairs (in the repo)** | **79.0%** | 80.9% |
+
+Second step, on the pair GNN (straight validation, 82.6% and 82.7% without the change):
+
+| change of the loss | pairs in order | top 8 found |
+|---|---|---|
+| pairs weighted by how wrong they are | 82.6% | 82.8% |
+| pairs with an early pick weighted more | 82.4% | 82.5% |
+| plus the old loss, weight 0.3 | 82.3% | 83.1% |
+| plus the teacher's gains after 0, 1, 2, 4 and 8 picks as targets, weight 0.3 | 82.1% | 82.6% |
+| the loss after every round, not only the last | 82.0% | 82.5% |
+| plus pairs across the border of the teacher's first 8 | 81.8% | **84.0%** |
+
+Losses that stress the top 8 find more of it, but order the rest worse, and did not save iterations.
+
+### 4.5 Training and size
+
+Pair GNN, straight validation. "Training systems" = pairs in order on the systems it was trained on.
+
+| change | validation | training systems | weights | training time |
+|---|---|---|---|---|
+| none (width 32, 3 rounds, 30 epochs) | 82.6% | 85.0% | 18,497 | 12 s |
+| **width 64** | **84.3%** | 88.0% | 71,809 | 18 s |
+| width 128 | 84.4% | 89.1% | 282,881 | 27 s |
+| 90 epochs | 83.9% | 88.4% | 18,497 | 35 s |
+| **6 rounds** | **83.8%** | 87.4% | 34,241 | 19 s |
+| 6 rounds with shared weights | 83.0% | 85.5% | 8,001 | 19 s |
+| batch 64 instead of 256 | 83.4% | 86.7% | 18,497 | 45 s |
+| normalised layers | 82.9% | 85.3% | 18,689 | 14 s |
+| weights averaged over training | 82.6% | 84.9% | 18,497 | 12 s |
+
+The small network was **too weak rather than overfitted**: it missed 15% of the pairs even on its own training systems.
+From width 64 on the gap to the training systems grows, so more data becomes useful.
+
+### 4.6 Structure and extra training systems
+
+Balanced validation, one run each:
+
+| version | pairs in order | it. 8 rows | 16 rows | weights | training time |
+|---|---|---|---|---|---|
+| ρ top-k | 55.8% | 3.00 | 1.80 | – | – |
+| pair GNN | 83.0% | 3.01 | 1.84 | 18,497 | 13 s |
+| width 64 | 84.2% | 2.96 | 1.79 | 71,809 | 18 s |
+| width 64, direct comparison of every two rows | 84.5% | 2.95 | 1.82 | 73,305 | 34 s |
+| width 64, 6 rounds | 85.3% | 2.94 | 1.75 | 134,017 | 31 s |
+| width 64, elimination in the network's own order | 85.5% | 2.92 | 1.77 | 109,442 | 41 s |
+| width 64, extra systems ×1 | 85.3% | 2.93 | 1.78 | 71,809 | 36 s |
+| width 64, extra systems ×2 | 86.1% | 2.94 | 1.75 | 71,809 | 53 s |
+| width 64, 6 rounds, extra systems ×2 | 86.9% | 2.85 | 1.74 | 134,017 | 89 s |
+| width 64, learned sorting + coupling curve | 86.2% | 2.88 | 1.73 | 112,801 | 102 s |
+| **the same with 5 rounds (best version)** | **87.0%** | **2.84** | **1.74** | 181,601 | 168 s |
+| teacher | 100% | 2.53 | 1.65 | – | – |
+
+**Learned sorting.** In every round the network computes 4 values of its own per row (a linear layer) and sorts the rows
+by each.
+- A row gets its 4 places as ln(1 + place), and separate messages from the rows above it in each sorting: Σ_i s_ri² g_ri
+  φ_i with g_ri = 1 if the value of i is larger than that of r, else 0. It also gets the sums of s² above and below.
+- Forward the comparison is exact, backward it has the gradient of a sigmoid (straight-through).
+
+**Learned coupling curve.** The weight s² of a message is replaced by 4 learned functions Σ_p a_p s^(2p), with a_p > 0
+and p = 1, 2, 4, 8, 32, 128, 512 (at width 32 only up to p = 32). So the network decides how much more a near-copy
+counts than a weak coupling. The gain is such a function too, so the network may learn something similar by itself.
+
+- At width 32 (straight validation, 82.6% without): sorting alone 83.4%, curve alone 83.8%, only the places 82.2%, only
+  the separate messages 82.3%. The parts help little alone.
+- **Price:** both need the couplings of all row pairs, so A_F has to be formed. The networks in the repo avoid that.
+
+**Elimination in the network's own order.** After the last round the rows are eliminated in the order of the current
+scores (one Cholesky factorisation of A_F, no gain computed). Each row learns how much of it is left and its new
+couplings, then gets a second score.
+
+**Extra training systems.** Copies of recorded training systems, labelled again by the teacher: in each a random share
+(0–40%) of the contacts removed, and the mass and inertia of every body scaled by 0.5–2. Making 17,000 systems takes
+about 5 s on the GPU.
+- They also mean 2 or 3 times as many training steps. 3× longer training alone gave +1.3 points at width 32, so part of
+  the gain may come from that.
+
+### 4.7 Earlier in the session: the first GNN
+
+Full numbers in `research_findings.md`, "First GNN for the row selection".
+- **A better order did not save iterations at first:** 79% against 67% of the pairs (MLP), but the same iterations with
+  8, 16 and 32 rows. The top 8 found stayed at 86–87%. Only the later versions, which find more of the top 8, save
+  iterations.
+- **Skipping near-copies** of rows already picked (s² > 0.9, plain / skipped, turning test): 3.09 / 2.76 iterations with
+  8 rows, but 1.72 / 2.09 with 16. The teacher gets worse with both. A near-copy can still be a good pick later, so a
+  fixed rule is not enough.
+- The recorded float32 inertia is not exactly symmetric (1e-7), which the joint elimination amplifies to up to 1e-4 on
+  TAROS. The GNN script symmetrises it; the teacher's labels do not (harmless).
+
+### 4.8 Not tested, and limits
+
+- **The two best ideas together** (learned sorting + coupling curve, with extra systems) were not trained; the run was
+  stopped before its first result.
+- **No version of sections 4.5 and 4.6 was run on test worlds**, on a robot left out of training, or timed.
+- **Unseen robot:** no tested version without the gain improved the order there (72–73% on TAROS). The extra systems
+  with changed masses were meant to help and still have to be tested on it.
+- Mostly one training run per version. The validation worlds were used many times, so the best numbers are slightly
+  optimistic.
+- Recorded systems, not rollouts.
+- Every system of the surface scenes still has 8 active contacts with no body and a zero Jacobian. They send no
+  messages, but distort the inputs summed over a body and the world. Left in on purpose for now.
+- The scripts of these experiments are not in the repo, except the pair GNN.
+
+### 4.9 Ideas from the literature
+
+Found by web search, summaries only.
+- Networks that imitate algorithms struggle to compare close values ([2307.08874](https://arxiv.org/abs/2307.08874)).
+  This fits our result that sorted places help.
+- Differentiable sorting: [SoftSort](https://arxiv.org/abs/2006.16038). Basis of the learned sorting.
+- Intermediate steps of the algorithm as extra targets ("hints"): [CLRS benchmark](https://arxiv.org/abs/2205.15659).
+  Did not help here.
+- Random inputs to tell equal nodes apart: [2210.10759](https://arxiv.org/abs/2210.10759). Did not help here.
+- [Ridge leverage scores](https://arxiv.org/abs/1511.07263) for choosing columns of a matrix. Small gain as an input.
+- A GNN that proposes an elimination order, with a Cholesky factorisation inside the training loop:
+  [Factorization-in-Loop](https://arxiv.org/abs/2511.09093). It minimises fill-in, not iterations.
+
+---
+
+## 5. Next steps
+
+1. **Fix the test set first.** Straight and turning worlds on both sides, for example test on worlds 0 and 3 of every 8
+   and validate on 2 and
+   5. Worlds 0, 8 and 16 have not been used to judge anything yet. Then retrain the MLP and the GNNs.
+2. **Decide whether a network is worth it at all.** ρ top-32 needs fewer iterations than every network and has never
+   been run in the engine. Compare Jacobi PCR, ρ 16 and ρ 32 in a rollout before building more.
+3. If yes: train learned sorting + coupling curve + extra systems together, and test on unseen robots.
+4. **Weight the training towards turning and hard systems**, where the teacher is clearly better than ρ.
+
+Ideas that are still open:
+- **A teacher that sees the right-hand side b.** The iterations also depend on b, but the Kaporin order does not, so
+  with today's labels the input log |b| share cannot help. It needs labels from a search on the true iteration count
+  (section 3.4), averaged over small changes of b, because without the noise such labels contain luck (1.59 against 2.14
+  iterations). Input: the reduced b_F − A_FS A_SS⁻¹ b_S.
+- **16 Kaporin rows with the 32-row shortlist** in the engine at 64 worlds, where the slowest world decides.
+- **The 7% of systems that stay at the cap** with every rule (section 3.1).
+- **Larger robots or piles of contacts**, where 8 to 32 rows are a small share of all rows.
+- The literature was not searched for the greedy Kaporin row rule itself, so no novelty claim should be made yet.

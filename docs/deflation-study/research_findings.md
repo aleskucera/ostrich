@@ -1367,6 +1367,8 @@ differences, up to 20). The harder Jacobi-driven systems were not tested.
 
 ## First MLP for the row selection (2026-12-22)
 
+**Correction (2026-12-30):** the test worlds of this section all turn; see "Balanced test worlds" at the end.
+
 Can a very small MLP copy the greedy Kaporin ranking of the contact rows? On top of 9c90b4c (not committed at the time
 of writing), RTX 3090 (cuda:0). Scripts: `test_scripts/deflation/kaporin_teacher.py`, `train_row_mlp.py`.
 
@@ -1447,6 +1449,8 @@ one.
   shapes.
 
 ## First GNN for the row selection, against the MLP (2026-12-30)
+
+**Correction (2026-12-30):** the test worlds of this section all turn; see "Balanced test worlds" at the end.
 
 Does it help if the contact rows can exchange information before they are scored? On top of eca699b (not committed at
 the time of writing), RTX 3090 (cuda:0). Script: `test_scripts/deflation/train_row_gnn.py`; it trains and evaluates all
@@ -1533,6 +1537,8 @@ This test is not in the repo.
 
 ## GNN trained on row pairs, with one sorted input (2026-12-30)
 
+**Correction (2026-12-30):** the test worlds of this section all turn; see "Balanced test worlds" at the end.
+
 Can the GNN of the previous section get closer to the teacher's order without using the teacher's gain as an input? On
 top of df843ef (not committed at the time of writing), RTX 3090 (cuda:0). Script:
 `test_scripts/deflation/train_row_gnn.py`, network "pair GNN". Same teacher, data and split.
@@ -1606,3 +1612,31 @@ No clear help (validation worlds, one seed): row index, random numbers, the othe
 - The contacts without a body are still in the data.
 
 **Next step:** better inputs that do not use the teacher's gain, above all for robots not seen in training.
+
+## Balanced test worlds, and further GNN improvements (2026-12-30)
+
+Experiments on top of 8ca1131, RTX 3090 (cuda:0). Scripts not in the repo. Full report, with everything that did not help:
+`gnn_research.md`, section 4.
+
+**The test set of the MLP and the GNNs contains only turning robots.** Every 4th world is held out (3, 7, 11, …), and in the
+dataset all worlds with an odd number turn, all others drive straight. The iterations saved over ρ in the three sections above
+therefore hold for turning only. On validation worlds of both kinds (iterations, one training run each):
+
+| | pairs in order | 8 rows: straight | turning | both | 16 rows, both |
+|---|---|---|---|---|---|
+| ρ | 56% | 2.86 | 3.14 | 3.00 | 1.80 |
+| pair GNN | 83% | 3.00 | 3.01 | 3.01 | 1.84 |
+| best new version | **87%** | 2.91 | **2.76** | **2.84** | **1.74** |
+| teacher | 100% | 2.69 | 2.36 | 2.53 | 1.65 |
+
+- **The pair GNN is not better than ρ overall**, only when turning. Even the best new version does not beat ρ when driving
+  straight, where the teacher itself saves little.
+- **What improved the order** (83% → 87%, without the teacher's gain as an input): 64 numbers per row instead of 32, more
+  rounds, sorting the rows by values the network learns, a learned weight for the couplings, and extra training systems made
+  from recorded ones.
+- **What did not:** four other losses, the teacher's gains as extra targets, a loss after every round, width 128.
+- With 32 rows ρ needs 1.04 iterations, fewer than any of these networks.
+- Not tested: the improvements combined, the final test worlds, an unseen robot, inference time.
+
+**Next step:** change the split of both training scripts to straight and turning worlds, retrain, and run ρ 32 in the engine
+before building more networks.
